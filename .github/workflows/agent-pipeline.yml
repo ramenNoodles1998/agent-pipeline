@@ -1,0 +1,100 @@
+# Runs the Kiro agent pipeline for one task, opens a PR, and merges + deploys it
+# automatically when the gate says PASS and CI is green.
+# Manual trigger only: the agents run with tools trusted, so never wire this to
+# pull_request_target, issue comments, or anything an outsider can trigger.
+name: agent-pipeline
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to build or fix
+        required: true
+        type: string
+      max_rounds:
+        description: Review/fix rounds before escalating to you
+        default: "3"
+        type: string
+concurrency:
+  group: agent-pipeline-${{ github.run_id }}
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      branch: ${{ steps.branch.outputs.name }}
+      decision: ${{ steps.pr.outputs.decision }}
+      pr: ${{ steps.pr.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install review tooling
+        run: |
+          npx --yes playwright install --with-deps chromium
+          pipx install semgrep
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
+      - name: Install Kiro CLI
+        run: curl -fsSL https://cli.kiro.dev/install | bash && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - id: branch
+        run: |
+          name="agent/run-${{ github.run_number }}"
+          git switch -c "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          git config user.name "kiro-pipeline[bot]"
+          git config user.email "kiro-pipeline@users.noreply.github.com"
+      - name: Run orchestrator
+        env:
+          KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+          TASK: ${{ inputs.task }}
+          MAX_ROUNDS: ${{ inputs.max_rounds }}
+        # The task is passed through an env var, never interpolated into the shell line.
+        run: |
+          kiro-cli chat --no-interactive --trust-all-tools --agent pipeline-orchestrator \
+            "Task: ${TASK}. Use --max-rounds ${MAX_ROUNDS}. Do not push; the workflow pushes." \
+            | tee .agent-pipeline-run.log
+      - name: Push branch and open draft PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TASK: ${{ inputs.task }}
+        run: |
+          decision=$(python3 -c "import json,glob;f=sorted(glob.glob('.agent-pipeline/gate-*.json'),key=lambda p:int(p.split('-')[-1][:-5]))[-1];print(json.load(open(f))['decision'])")
+          git push -u origin HEAD
+          gh label create "agent:${decision,,}" --color 5319e7 --force
+          gh pr create --draft --base main --title "agent: ${TASK:0:60}" \
+            --body-file .agent-pipeline/SUMMARY.md --label "agent:${decision,,}"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          echo "url=$(gh pr view --json url -q .url)" >> "$GITHUB_OUTPUT"
+  ci:
+    needs: pipeline
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.pipeline.outputs.branch }}
+  # Auto-merge: only when the deterministic gate said PASS and CI is green on the exact branch.
+  # ESCALATE and FIX never merge; those PRs wait for you.
+  merge:
+    needs: [pipeline, ci]
+    if: needs.pipeline.outputs.decision == 'PASS'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge and deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ needs.pipeline.outputs.pr }}
+        # A merge made with GITHUB_TOKEN does not fire push workflows, so deploy is
+        # dispatched explicitly (workflow_dispatch is allowed from GITHUB_TOKEN).
+        run: |
+          gh pr ready "$PR"
+          gh pr merge "$PR" --squash --delete-branch
+          gh workflow run deploy.yml --ref main

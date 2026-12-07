@@ -7,6 +7,11 @@
 #   agent-run --pr "task"             also push the branch and open a PR
 #   agent-run --pr --merge "task"     also merge the PR when the gate says PASS and CI is green
 #   agent-run status                  is a run going? show the tail of the latest log
+#   agent-run --refine-only "task"    just show the improved task, run nothing
+#
+# Before running, a read-only agent (pipeline-refiner) rewrites the task into a specific one:
+# what changes and where, acceptance criteria, out of scope, assumptions. You approve, edit,
+# or reject it. --no-refine skips this; --yes accepts it without asking.
 #
 # Options: --rounds N (default 3), --repo DIR (default .),
 #          --base BRANCH  branch PRs target (default: the remote's default branch, else main).
@@ -20,13 +25,23 @@ set -euo pipefail
 
 PIPELINE_HOME="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 RUNS_DIR="${AGENT_RUN_LOGS:-$HOME/.agent-runs}"
-ROUNDS=3 BASE='' REPO=. PR=0 MERGE=0 TASK="" CMD=run
+ROUNDS=3 BASE='' REPO=. PR=0 MERGE=0 TASK="" CMD=run REFINE=1 YES=0 REFINE_ONLY=0
 MAX_ATTEMPTS=4
 
 die() { echo "agent-run: $*" >&2; exit 1; }
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# Prints the refined task, or nothing if the refiner failed or returned no task.
+refine_task() {
+  local out
+  out="$(kiro-cli chat --no-interactive --trust-all-tools --agent-engine v2 --agent pipeline-refiner \
+    "Rough task from the owner:
+
+$1" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" || true
+  awk '/^===REFINED TASK===/{f=1;next} /^===END===/{f=0} f' <<<"$out" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -38,6 +53,9 @@ while [ $# -gt 0 ]; do
     --repo) REPO="${2:?}"; shift ;;
     --pr) PR=1 ;;
     --merge) MERGE=1; PR=1 ;;
+    --no-refine) REFINE=0 ;;
+    --yes|-y) YES=1 ;;
+    --refine-only) REFINE_ONLY=1 ;;
     -*) die "unknown option $1 (see --help)" ;;
     *) TASK="$1" ;;
   esac
@@ -97,6 +115,30 @@ who="$(kiro-cli whoami 2>&1 | head -1)"
 case "$who" in *"Not logged in"*) die "kiro-cli is not logged in";; esac
 if [ "$PR" = 1 ]; then gh auth status >/dev/null 2>&1 || die "gh is not logged in"; fi
 
+if [ "$REFINE" = 1 ] || [ "$REFINE_ONLY" = 1 ]; then
+  say "Improving the task (read-only refiner)..."
+  refined="$(refine_task "$TASK")"
+  if [ -z "$refined" ]; then
+    echo "agent-run: the refiner returned nothing; using your task as written." >&2
+  else
+    echo; say "Improved task:"; echo "$refined"; echo
+    [ "$REFINE_ONLY" = 1 ] && exit 0
+    choice=y
+    if [ "$YES" = 0 ] && [ -t 0 ]; then
+      read -r -p "Use it? [Y]es / [e]dit / [o]riginal / [q]uit: " choice
+    fi
+    case "${choice:-y}" in
+      y|Y|yes) TASK="$refined
+
+Original request: $TASK" ;;
+      e|E) tmp="$(mktemp --suffix=.md)"; printf '%s\n\nOriginal request: %s\n' "$refined" "$TASK" > "$tmp"
+           "${EDITOR:-nano}" "$tmp"; TASK="$(cat "$tmp")"; rm -f "$tmp" ;;
+      o|O) ;;
+      *) echo "Stopped. Nothing was changed."; exit 0 ;;
+    esac
+  fi
+fi
+
 SUFFIX="r$(date +%Y%m%d-%H%M%S)"
 slug="$(tr '[:upper:]' '[:lower:]' <<<"$TASK" | tr -cs 'a-z0-9' '-' | sed 's/^-*//' | cut -c1-40 | sed 's/-*$//')"
 slug="${slug:-task}"
@@ -111,6 +153,7 @@ say "Repo:    $(pwd)"
 say "Branch:  $BRANCH (from $from; PRs target $BASE)"
 say "Kiro:    $who"
 say "Log:     $LOG   (watch: tail -f $LOG)"
+printf 'TASK:\n%s\n\n' "$TASK" > "$LOG"
 echo
 
 PROMPT="Task: ${TASK}

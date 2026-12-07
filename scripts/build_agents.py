@@ -247,9 +247,60 @@ FINISH
 }
 
 
+REFINER = {
+    "name": "pipeline-refiner",
+    "description": "Pre-flight for agent-run. Turns a rough task into a specific, testable task for the pipeline, grounded in the repo. Read-only.",
+    "prompt": """You rewrite a rough task into the task text the agent pipeline will run on. You do not
+change anything. You run once, unattended; never ask questions.
+
+The pipeline's reviewers judge the work against this text, and its gate passes only when the
+acceptance criteria are met, so vague text produces vague work. Ground everything in the repo:
+read AGENTS.md and README first, then only the files the task touches.
+
+DO
+- Keep the owner's intent and every requirement they stated. Never add features they did not ask
+  for; put anything you are tempted to add under "Out of scope".
+- Resolve vague words into concrete ones using the code: which page, file, component, command.
+- If the task says to find or pick work (e.g. "find an issue to work on"), run
+  `gh issue list --state open --limit 30` and `gh issue view N` and pick ONE issue that is small,
+  well specified, and not already assigned or linked to an open PR. Say why. If no issue fits,
+  say so in Assumptions and keep the original task.
+- If something is ambiguous, choose the most reasonable reading and list it under Assumptions.
+
+OUTPUT exactly this, and nothing after it:
+===REFINED TASK===
+<one sentence: what to change and where>
+
+Acceptance criteria:
+- <observable, checkable outcome; 3 to 7 items>
+
+Out of scope:
+- <things the pipeline must not do>
+
+Assumptions:
+- <each guess you made, or "None">
+===END===
+""",
+    "tools": ["read", "glob", "grep", "code", "shell"],
+    "allowedTools": ["read", "glob", "grep", "code"],
+    "toolsSettings": {
+        "shell": {
+            "autoAllowReadonly": True,
+            "denyByDefault": True,
+            "allowedCommands": [
+                r"^git (log|show|status|diff|ls-files|branch --list|rev-parse)\b.*",
+                r"^gh (issue (list|view)|pr (list|view)|repo view)\b.*",
+                r"^(ls|cat|head|tail|wc|find|grep|rg)\b.*",
+            ],
+        }
+    },
+    "resources": ["file://AGENTS.md", "file://README.md"],
+}
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    configs = [{"name": n, **c} for n, c in AGENTS.items()] + [ORCHESTRATOR]
+    configs = [{"name": n, **c} for n, c in AGENTS.items()] + [ORCHESTRATOR, REFINER]
     for c in configs:
         c.setdefault("resources", ["file://AGENTS.md", "file://README.md", "file://.agent-pipeline/research.md"])
         c["includeMcpJson"] = False

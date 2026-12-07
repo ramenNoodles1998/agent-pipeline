@@ -199,6 +199,11 @@ say "Log:     $LOG   (watch: tail -f $LOG)"
 printf 'TASK:\n%s\n\n' "$TASK" > "$LOG"
 echo
 
+TEAM_NOTE=""
+if [ "$MODE" = team ]; then TEAM_NOTE="
+TEAM REPO: the PR must contain only the change the task asks for. Tell every stage: do not create
+or edit AGENTS.md or any other agent-memory or steering file (CLAUDE.md, .kiro/, .claude/);
+the researcher puts durable lessons under 'Learned' in research-${SUFFIX}.md instead."; fi
 PROMPT="Task: ${TASK}
 
 Use --max-rounds ${ROUNDS}. Review against commit ${start} (where this run branched); you are already on the run branch.
@@ -207,7 +212,9 @@ coder-${SUFFIX}-N.md, findings/*-${SUFFIX}-N.json, gate-${SUFFIX}-N.json,
 history-${SUFFIX}.json, SUMMARY-${SUFFIX}.md. Never delete or overwrite earlier runs' files.
 Run reviews only after the coder's commit exists. Do not push.
 Run the gate as: python3 ${GATE} ... (instead of scripts/gate.py). Findings follow ${SCHEMA}.
-Write the PR body to .agent-pipeline/PR-${SUFFIX}.md.${ISSUE:+ This work closes issue #${ISSUE}.}"
+Write the PR body to .agent-pipeline/PR-${SUFFIX}.md.${ISSUE:+ This work closes issue #${ISSUE}.}
+When you start a review stage, tell it to read the findings schema; never describe the JSON format
+yourself.${TEAM_NOTE}"
 RESUME="
 
 RESUME: a previous attempt of this exact run was interrupted by service throttling.

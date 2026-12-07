@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# agent-run: run the Kiro agent pipeline locally on one task, in any git repo.
+#
+#   agent-run install                 copy the agents, gate, and schema into this repo
+#   agent-run "task text"             run on a new branch; commits locally, pushes nothing
+#   agent-run -f task.md              read the task from a file
+#   agent-run --pr "task"             also push the branch and open a PR
+#   agent-run --pr --merge "task"     also merge the PR when the gate says PASS and CI is green
+#   agent-run status                  is a run going? show the tail of the latest log
+#
+# Options: --rounds N (default 3), --base BRANCH (default main), --repo DIR (default .)
+#
+# It does what .github/workflows/agent-pipeline.yml does, without GitHub Actions:
+# new branch -> orchestrator (research -> code -> review|security|ux-qa -> gate.py, looped)
+# -> read the gate's decision -> optional push / PR / merge. The gate script, not a model,
+# decides PASS / FIX / ESCALATE. Kiro uses whatever account `kiro-cli whoami` shows.
+set -euo pipefail
+
+PIPELINE_HOME="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+RUNS_DIR="${AGENT_RUN_LOGS:-$HOME/.agent-runs}"
+ROUNDS=3 BASE=main REPO=. PR=0 MERGE=0 TASK="" CMD=run
+MAX_ATTEMPTS=4
+
+die() { echo "agent-run: $*" >&2; exit 1; }
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    install|status) CMD="$1" ;;
+    -h|--help) usage 0 ;;
+    -f) [ -n "${2:-}" ] || die "-f needs a file"; TASK="$(cat "$2")"; shift ;;
+    --rounds) ROUNDS="${2:?}"; shift ;;
+    --base) BASE="${2:?}"; shift ;;
+    --repo) REPO="${2:?}"; shift ;;
+    --pr) PR=1 ;;
+    --merge) MERGE=1; PR=1 ;;
+    -*) die "unknown option $1 (see --help)" ;;
+    *) TASK="$1" ;;
+  esac
+  shift
+done
+
+cd "$REPO"
+mkdir -p "$RUNS_DIR"
+
+# ---------------------------------------------------------------------------
+if [ "$CMD" = status ]; then
+  if pgrep -f "agent pipeline-orchestrator" >/dev/null; then say "A run is going:"; pgrep -af "agent-run|agent pipeline-orchestrator" | grep -v pgrep | cut -c1-120
+  else say "No run is going."; fi
+  # shellcheck disable=SC2012  # log names are ours: repo-rYYYYMMDD-HHMMSS.log
+  latest="$(ls -t "$RUNS_DIR"/*.log 2>/dev/null | head -1 || true)"
+  [ -n "$latest" ] && { say "Latest log: $latest"; tail -n 15 "$latest"; }
+  exit 0
+fi
+
+git rev-parse --show-toplevel >/dev/null 2>&1 || die "not a git repo: $(pwd)"
+cd "$(git rev-parse --show-toplevel)"
+
+# ---------------------------------------------------------------------------
+if [ "$CMD" = install ]; then
+  mkdir -p .kiro/agents scripts schemas
+  cp "$PIPELINE_HOME"/.kiro/agents/pipeline-*.json .kiro/agents/
+  cp "$PIPELINE_HOME"/scripts/gate.py scripts/
+  cp "$PIPELINE_HOME"/schemas/finding.schema.json schemas/
+  [ -f AGENTS.md ] || printf '# AGENTS.md\n\nRepo memory for agents. Read first; append to "Learned".\n\n## Learned\n' > AGENTS.md
+  grep -qxF '.agent-pipeline/qa/' .gitignore 2>/dev/null || echo '.agent-pipeline/qa/' >> .gitignore
+  say "Installed into $(pwd). Review and commit:"; git status --short
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+[ -n "$TASK" ] || usage 1
+[ "$(wc -w <<<"$TASK")" -ge 4 ] || die "describe the task in a sentence (got: '$TASK')"
+command -v kiro-cli >/dev/null || die "kiro-cli not found"
+if [ ! -f scripts/gate.py ] || [ ! -f .kiro/agents/pipeline-orchestrator.json ]; then
+  die "this repo has no pipeline; run: agent-run install"
+fi
+[ -z "$(git status --porcelain --untracked-files=no)" ] || die "uncommitted changes; commit or stash first"
+if pgrep -f "agent pipeline-orchestrator" >/dev/null; then die "a run is already going (agent-run status)"; fi
+who="$(kiro-cli whoami 2>&1 | head -1)"
+case "$who" in *"Not logged in"*) die "kiro-cli is not logged in";; esac
+if [ "$PR" = 1 ]; then gh auth status >/dev/null 2>&1 || die "gh is not logged in"; fi
+
+SUFFIX="r$(date +%Y%m%d-%H%M%S)"
+slug="$(tr '[:upper:]' '[:lower:]' <<<"$TASK" | tr -cs 'a-z0-9' '-' | cut -c1-40 | sed 's/-$//')"
+BRANCH="agent/${slug}-${SUFFIX#r}"
+LOG="$RUNS_DIR/$(basename "$(pwd)")-$SUFFIX.log"
+
+git fetch -q origin "$BASE" 2>/dev/null || true
+start="$(git rev-parse --verify -q "origin/$BASE" || git rev-parse "$BASE")"
+git switch -q -c "$BRANCH" "$start"
+
+say "Repo:    $(pwd)"
+say "Branch:  $BRANCH (from $BASE)"
+say "Kiro:    $who"
+say "Log:     $LOG   (watch: tail -f $LOG)"
+echo
+
+PROMPT="Task: ${TASK}
+
+Use --max-rounds ${ROUNDS}. Base branch is ${BASE}; you are already on the run branch.
+Name every pipeline file with the suffix -${SUFFIX}: research-${SUFFIX}.md,
+coder-${SUFFIX}-N.md, findings/*-${SUFFIX}-N.json, gate-${SUFFIX}-N.json,
+history-${SUFFIX}.json, SUMMARY-${SUFFIX}.md. Never delete or overwrite earlier runs' files.
+Run reviews only after the coder's commit exists. Do not push."
+RESUME="
+
+RESUME: a previous attempt of this exact run was interrupted by service throttling.
+Read .agent-pipeline/round, the -${SUFFIX} files, and git log, then continue from the
+first stage that has not finished. Do not redo finished stages. Re-run any stage whose
+output file is missing or invalid."
+
+rc=1
+for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+  p="$PROMPT"; [ "$attempt" -gt 1 ] && p="$PROMPT$RESUME"
+  set +e
+  kiro-cli chat --no-interactive --trust-all-tools --agent-engine v2 \
+    --agent pipeline-orchestrator "$p" 2>&1 | tee -a "$LOG"
+  rc=${PIPESTATUS[0]}
+  set -e
+  [ "$rc" -eq 0 ] && break
+  tail -n 20 "$LOG" | grep -qi throttl || { echo "agent-run: orchestrator failed (exit $rc)" >&2; break; }
+  wait=$((attempt * 120))
+  say "Kiro throttled the run (attempt $attempt/$MAX_ATTEMPTS). Resuming in ${wait}s."
+  sleep "$wait"
+done
+
+# Latest round's gate file for this run, by round number (the suffix itself contains dashes).
+read -r gate decision < <(python3 - "$SUFFIX" <<'PY'
+import glob, json, sys
+files = glob.glob(f".agent-pipeline/gate-{sys.argv[1]}-*.json")
+if not files:
+    print("- NONE")
+else:
+    f = max(files, key=lambda p: int(p.rsplit("-", 1)[1].split(".")[0]))
+    print(f, json.load(open(f)).get("decision", "NONE"))
+PY
+)
+[ "$gate" = "-" ] && gate=""
+summary=".agent-pipeline/SUMMARY-$SUFFIX.md"
+
+echo
+say "Gate decision: $decision${gate:+  ($gate)}"
+say "Commits on $BRANCH:"; git log --oneline "$start..HEAD" | sed 's/^/  /'
+[ -f "$summary" ] && say "Summary: $summary"
+
+if [ "$decision" = NONE ]; then
+  echo "No gate decision: the run stopped early (exit $rc). Work so far is on $BRANCH; see $LOG."
+  exit 1
+fi
+
+if [ "$PR" = 0 ]; then
+  echo "Nothing pushed. To publish: git push -u origin $BRANCH && gh pr create --base $BASE"
+  exit 0
+fi
+
+git push -q -u origin "$BRANCH"
+body="$summary"; [ -f "$body" ] || { body="$(mktemp)"; echo "Gate decision: $decision" > "$body"; }
+draft=(); [ "$decision" = PASS ] || draft=(--draft)
+url="$(gh pr create --base "$BASE" --head "$BRANCH" "${draft[@]}" --title "agent: ${TASK:0:60}" --body-file "$body")"
+say "PR: $url"
+
+if [ "$MERGE" = 1 ]; then
+  if [ "$decision" != PASS ]; then echo "Not merging: the gate said $decision. The PR waits for you."; exit 0; fi
+  say "Waiting for CI on the PR..."
+  sleep 15
+  if gh pr checks "$url" --watch --fail-fast; then
+    gh pr merge "$url" --squash --delete-branch
+    say "Merged."
+  else
+    echo "CI failed; not merging. The PR waits for you."; exit 1
+  fi
+fi

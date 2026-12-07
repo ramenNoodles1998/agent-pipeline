@@ -13,25 +13,36 @@
 # what changes and where, acceptance criteria, out of scope, assumptions. You approve, edit,
 # or reject it. --no-refine skips this; --yes accepts it without asking.
 #
-# Options: --rounds N (default 3), --repo DIR (default .),
-#          --base BRANCH  branch PRs target (default: the remote's default branch, else main).
-# The run branch starts from your CURRENT commit, so commit the pipeline files first.
+# Options: --rounds N (default 3), --repo DIR (default .), --reviewer WHO (gh pr --reviewer),
+#          --base BRANCH  branch PRs target (default: develop if the remote has it, else the
+#                         remote's default branch).
+#
+# Two modes, picked automatically:
+#   team  the repo does not carry the pipeline (e.g. Boise-State-Development repos). Agents come
+#         from ~/.kiro/agents, the gate from this toolkit; run records stay out of git
+#         (.git/info/exclude) and the PR contains only the change. Branch from origin/<base>.
+#   repo  the repo has `agent-run install` committed (personal repos). Records are committed;
+#         the branch starts from your current commit.
+# PRs follow the Web Team conventions (delivery-playbook open-pr): branch <issue#>-<slug>,
+# outcome-first title, "Closes #N", the repo's PR template. --merge is refused on
+# Boise-State-Development repos: PRs there need a human review.
 #
 # It does what .github/workflows/agent-pipeline.yml does, without GitHub Actions:
 # new branch -> orchestrator (research -> code -> review|security|ux-qa -> gate.py, looped)
 # -> read the gate's decision -> optional push / PR / merge. The gate script, not a model,
 # decides PASS / FIX / ESCALATE. Kiro uses whatever account `kiro-cli whoami` shows.
 set -euo pipefail
+trap 'rc=$?; [ $rc -ne 0 ] && echo "agent-run: stopped unexpectedly at line $LINENO (exit $rc)" >&2' ERR
 
 PIPELINE_HOME="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 RUNS_DIR="${AGENT_RUN_LOGS:-$HOME/.agent-runs}"
-ROUNDS=3 BASE='' REPO=. PR=0 MERGE=0 TASK="" CMD=run REFINE=1 YES=0 REFINE_ONLY=0
+ROUNDS=3 BASE='' REVIEWER='' REPO=. PR=0 MERGE=0 TASK="" CMD=run REFINE=1 YES=0 REFINE_ONLY=0
 MAX_ATTEMPTS=4
 
 die() { echo "agent-run: $*" >&2; exit 1; }
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # Prints the refined task, or nothing if the refiner failed or returned no task.
 refine_task() {
@@ -50,6 +61,7 @@ while [ $# -gt 0 ]; do
     -f) [ -n "${2:-}" ] || die "-f needs a file"; TASK="$(cat "$2")"; shift ;;
     --rounds) ROUNDS="${2:?}"; shift ;;
     --base) BASE="${2:?}"; shift ;;
+    --reviewer) REVIEWER="${2:?}"; shift ;;
     --repo) REPO="${2:?}"; shift ;;
     --pr) PR=1 ;;
     --merge) MERGE=1; PR=1 ;;
@@ -98,16 +110,29 @@ fi
 [ -n "$TASK" ] || usage 1
 [ "$(wc -w <<<"$TASK")" -ge 4 ] || die "describe the task in a sentence (got: '$TASK')"
 command -v kiro-cli >/dev/null || die "kiro-cli not found"
-# The run branch starts from HEAD, so the pipeline must be committed there, not just on disk.
-for f in scripts/gate.py .kiro/agents/pipeline-orchestrator.json schemas/finding.schema.json; do
-  if ! git cat-file -e "HEAD:$f" 2>/dev/null; then
-    if [ -f "$f" ]; then die "$f exists but is not committed on $(git branch --show-current); commit it first"; fi
-    die "this repo has no pipeline; run: agent-run install, then commit the files"
+remote="$(git remote get-url origin 2>/dev/null || true)"
+ORG=0; case "$remote" in *[:/]Boise-State-Development/*) ORG=1 ;; esac
+if git cat-file -e HEAD:scripts/gate.py 2>/dev/null && git cat-file -e HEAD:.kiro/agents/pipeline-orchestrator.json 2>/dev/null; then
+  MODE=repo GATE=scripts/gate.py SCHEMA=schemas/finding.schema.json
+  if [ "$ORG" = 1 ] && [ -z "${AGENT_RUN_ALLOW_REPO_MODE:-}" ]; then
+    die "this branch carries the pipeline files, and a team PR must not. Switch to the base branch (e.g. git switch develop) and run again; agent-run uses the shared agents from ~/.kiro/agents."
   fi
-done
+else
+  MODE=team GATE="$PIPELINE_HOME/scripts/gate.py" SCHEMA="$PIPELINE_HOME/schemas/finding.schema.json"
+  [ -f "$HOME/.kiro/agents/pipeline-orchestrator.json" ] || die "no pipeline agents in ~/.kiro/agents; link them from $PIPELINE_HOME/.kiro/agents"
+  if [ -f .kiro/agents/pipeline-orchestrator.json ] || [ -f scripts/gate.py ]; then
+    die "pipeline files are on disk but not committed here. For team repos remove them (they would end up in the PR); for your own repos commit them."
+  fi
+fi
+export AGENT_PIPELINE_GATE="$GATE" AGENT_PIPELINE_SCHEMA="$SCHEMA"
 if [ -z "$BASE" ]; then
-  BASE="$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
-  BASE="${BASE:-main}"
+  if git ls-remote --exit-code --heads origin develop >/dev/null 2>&1; then BASE=develop
+  else BASE="$( { git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true; } | sed 's|^origin/||')"
+       [ -n "$BASE" ] || BASE="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || true)"
+       BASE="${BASE:-main}"; fi
+fi
+if [ "$ORG" = 1 ] && [ "$MERGE" = 1 ]; then
+  die "--merge is off for Boise-State-Development repos: a PR there needs a human review. Use --pr."
 fi
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "uncommitted changes; commit or stash first"
 if pgrep -f "agent pipeline-orchestrator" >/dev/null; then die "a run is already going (agent-run status)"; fi
@@ -139,18 +164,36 @@ Original request: $TASK" ;;
   fi
 fi
 
+# The refined task's first lines name the issue and an outcome-first title.
+ISSUE="$(sed -n 's/^Issue: *#\{0,1\}\([0-9][0-9]*\).*/\1/p' <<<"$TASK" | head -1)"
+TITLE="$(sed -n 's/^Title: *//p' <<<"$TASK" | head -1)"
+[ -n "$ISSUE" ] || ISSUE="$(grep -oE '(#|issue )[0-9]+' <<<"$TASK" | head -1 | grep -oE '[0-9]+' || true)"
+TITLE="${TITLE:-$(head -1 <<<"$TASK" | cut -c1-70)}"
+
 SUFFIX="r$(date +%Y%m%d-%H%M%S)"
-slug="$(tr '[:upper:]' '[:lower:]' <<<"$TASK" | tr -cs 'a-z0-9' '-' | sed 's/^-*//' | cut -c1-40 | sed 's/-*$//')"
+slug="$(tr '[:upper:]' '[:lower:]' <<<"$TITLE" | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//')"
+# At most 40 characters, cut at a word boundary.
+[ "${#slug}" -gt 40 ] && slug="$(cut -c1-41 <<<"$slug" | sed 's/-[^-]*$//')"
 slug="${slug:-task}"
-BRANCH="agent/${slug}-${SUFFIX#r}"
+if [ -n "$ISSUE" ]; then BRANCH="${ISSUE}-${slug}"; else BRANCH="agent/${slug}-${SUFFIX#r}"; fi
+git show-ref -q --verify "refs/heads/$BRANCH" && BRANCH="${BRANCH}-${SUFFIX#r}"
 LOG="$RUNS_DIR/$(basename "$(pwd)")-$SUFFIX.log"
 
-from="$(git branch --show-current)"; from="${from:-$(git rev-parse --short HEAD)}"
-start="$(git rev-parse HEAD)"
-git switch -q -c "$BRANCH"
+if [ "$MODE" = team ]; then
+  git fetch -q origin "$BASE" || die "cannot fetch origin/$BASE"
+  from="origin/$BASE"; start="$(git rev-parse "origin/$BASE")"
+  # Run records stay on this machine, out of the PR.
+  grep -qxF '.agent-pipeline/' .git/info/exclude 2>/dev/null || echo '.agent-pipeline/' >> .git/info/exclude
+else
+  from="$(git branch --show-current)"; from="${from:-$(git rev-parse --short HEAD)}"
+  start="$(git rev-parse HEAD)"
+fi
+git switch -q -c "$BRANCH" "$start"
 
 say "Repo:    $(pwd)"
+say "Mode:    $MODE$( [ "$ORG" = 1 ] && echo ' (Boise-State-Development conventions)')"
 say "Branch:  $BRANCH (from $from; PRs target $BASE)"
+[ -n "$ISSUE" ] && say "Issue:   #$ISSUE"
 say "Kiro:    $who"
 say "Log:     $LOG   (watch: tail -f $LOG)"
 printf 'TASK:\n%s\n\n' "$TASK" > "$LOG"
@@ -162,7 +205,9 @@ Use --max-rounds ${ROUNDS}. Review against commit ${start} (where this run branc
 Name every pipeline file with the suffix -${SUFFIX}: research-${SUFFIX}.md,
 coder-${SUFFIX}-N.md, findings/*-${SUFFIX}-N.json, gate-${SUFFIX}-N.json,
 history-${SUFFIX}.json, SUMMARY-${SUFFIX}.md. Never delete or overwrite earlier runs' files.
-Run reviews only after the coder's commit exists. Do not push."
+Run reviews only after the coder's commit exists. Do not push.
+Run the gate as: python3 ${GATE} ... (instead of scripts/gate.py). Findings follow ${SCHEMA}.
+Write the PR body to .agent-pipeline/PR-${SUFFIX}.md.${ISSUE:+ This work closes issue #${ISSUE}.}"
 RESUME="
 
 RESUME: a previous attempt of this exact run was interrupted by service throttling.
@@ -209,16 +254,42 @@ if [ "$decision" = NONE ]; then
   exit 1
 fi
 
+# Keep a copy of this run's records beside the log (in team mode they are not committed).
+mkdir -p "$RUNS_DIR/$SUFFIX" && cp .agent-pipeline/*-"$SUFFIX"* "$RUNS_DIR/$SUFFIX/" 2>/dev/null || true
+
+if [ "$(git rev-list --count "$start..HEAD")" = 0 ]; then echo "The run made no commits; nothing to open."; exit 1; fi
+
+# PR body: the orchestrator's draft, else the repo template, else the Web Team layout.
+body="$(mktemp)"
+if [ -s ".agent-pipeline/PR-$SUFFIX.md" ]; then cp ".agent-pipeline/PR-$SUFFIX.md" "$body"
+elif [ -f .github/pull_request_template.md ]; then sed '/<!--/,/-->/d' .github/pull_request_template.md > "$body"
+else printf '## What changed\n\n## Acceptance criteria\n\n## How it was tested\n\n## Deploy notes\nNone\n' > "$body"; fi
+if [ -n "$ISSUE" ] && ! grep -qE "(Closes|Fixes|Resolves|Part of) #$ISSUE\b" "$body"; then
+  sed -i '/^Closes #$/d' "$body"; sed -i "1i Closes #$ISSUE\n" "$body"
+fi
+[ -n "$ISSUE" ] || sed -i '/^Closes #$/d' "$body"
+cp "$body" "$RUNS_DIR/$SUFFIX/PR-body.md" 2>/dev/null || true
+
+# Hard rule from the playbook: no personal data. Emails in the diff or body block a ready PR.
+pii="$( { git diff "$start..HEAD" | grep '^+' | grep -v '^+++'; cat "$body"; } | grep -oiE '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}' \
+  | grep -viE 'noreply|example\.(com|org)|@users\.noreply' | sort -u || true)"
+
+say "PR title: $TITLE"
+say "PR body:  $RUNS_DIR/$SUFFIX/PR-body.md"
+if [ -n "$pii" ]; then echo "Found email addresses in the change or PR body; it will open as a draft:"; while read -r e; do echo "  $e"; done <<<"$pii"; fi
+
 if [ "$PR" = 0 ]; then
-  echo "Nothing pushed. To publish: git push -u origin $BRANCH && gh pr create --base $BASE"
+  echo "Nothing pushed. Review the branch, then: agent-run is done; publish with"
+  echo "  git push -u origin $BRANCH && gh pr create --base $BASE --title \"$TITLE\" --body-file $RUNS_DIR/$SUFFIX/PR-body.md"
   exit 0
 fi
 
 git push -q -u origin "$BRANCH"
-body="$summary"; [ -f "$body" ] || { body="$(mktemp)"; echo "Gate decision: $decision" > "$body"; }
-draft=(); [ "$decision" = PASS ] || draft=(--draft)
-url="$(gh pr create --base "$BASE" --head "$BRANCH" "${draft[@]}" --title "agent: ${TASK:0:60}" --body-file "$body")"
-say "PR: $url"
+# Draft PRs don't move the board card; only a PASS without personal data opens ready for review.
+draft=(); { [ "$decision" = PASS ] && [ -z "$pii" ]; } || draft=(--draft)
+reviewer=(); [ -n "$REVIEWER" ] && reviewer=(--reviewer "$REVIEWER")
+url="$(gh pr create --base "$BASE" --head "$BRANCH" "${draft[@]}" "${reviewer[@]}" --title "$TITLE" --body-file "$body")"
+say "PR: $url${draft:+ (draft)}"
 
 if [ "$MERGE" = 1 ]; then
   if [ "$decision" != PASS ]; then echo "Not merging: the gate said $decision. The PR waits for you."; exit 0; fi

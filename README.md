@@ -41,6 +41,26 @@ Every finding gets a rank:
 Everything a run produces is committed under `.agent-pipeline/`: the plan, findings, gate
 decisions, and `SUMMARY-<run>.md`.
 
+## Team repos vs your own repos
+
+`agent-run` picks the mode itself:
+
+| | Team repo (e.g. Boise-State-Development) | Your own repo |
+|---|---|---|
+| Pipeline files in the repo | No. Agents come from `~/.kiro/agents`, the gate from this toolkit | Yes, `agent-run install` once and commit |
+| Run records (`.agent-pipeline/`) | Kept out of git (`.git/info/exclude`); copies in `~/.agent-runs/<run>/` | Committed on the branch |
+| Branch | `<issue#>-<slug>` from `origin/develop` (or the default branch) | `<issue#>-<slug>`, or `agent/<slug>-<time>`, from your current commit |
+| `--merge` | Refused: team PRs need a human review | Allowed |
+
+PRs follow the Web Team conventions in `delivery-playbook` (`open-pr` skill):
+
+- **Title:** outcome first.
+- **First line:** `Closes #N`, which moves the board card.
+- **Body:** the repo's `.github/pull_request_template.md`: What changed, Acceptance criteria, How it was tested, Deploy notes.
+- **Draft vs ready:** a run opens a PR as a draft unless the gate said PASS. Draft PRs don't move the card.
+- **No personal data:** email addresses found in the diff or PR body force a draft. The coder is told never to write names, emails or IDs, to sign off commits (`git commit -s`) when CONTRIBUTING asks for it, and to reference the issue as `#N`.
+- **Out of scope:** problems outside the task are listed under "Follow-up issues" in the run summary, not fixed in the PR.
+
 ## Run it locally: `agent-run`
 
 ```bash

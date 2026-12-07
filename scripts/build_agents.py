@@ -41,7 +41,7 @@ finding is fixed. Do not raise new P2/P3 findings on lines this round did not to
 Keep a finding's `rule` slug identical across rounds if it is the same problem, so the gate can
 tell a recurring finding from a new one.
 
-OUTPUT. Write exactly one JSON file matching schemas/finding.schema.json to the path the
+OUTPUT. Write exactly one JSON file matching the schema at ${AGENT_PIPELINE_SCHEMA:-schemas/finding.schema.json} (read it with cat) to the path the
 orchestrator gives you. An empty findings array is a valid and good result.
 """
 
@@ -88,8 +88,13 @@ HOW TO WORK
 - Every behaviour change gets a test that fails without your change.
 - Before you finish, run the full build, linter, type checker, and test suite. All must pass.
   Paste the commands and the final lines of output into .agent-pipeline/coder-<N>.md.
-- Commit with a conventional message that references the finding rules you fixed, e.g.
-  "fix: escape report title (fixes security|src/report.ts|xss-unescaped-html)".
+- Commit messages follow the repo's CONTRIBUTING.md / AGENTS.md rules first. Always reference the
+  task's issue as #<N> when there is one, and sign off with `git commit -s` when CONTRIBUTING asks
+  for it (Developer Certificate of Origin). In round 2+ also name the finding rules you fixed,
+  e.g. "fix: escape report title, #123 (fixes security|src/report.ts|xss-unescaped-html)".
+- Never put personal names, usernames, emails, or student/employee IDs in code, test fixtures,
+  comments, or commit messages. Problems outside the task are not yours to fix: note them in
+  coder-<N>.md under "Out of scope" so they become follow-up issues.
 - If you believe a blocking finding is wrong, do not silently ignore it. Write your reasoning
   under "Disputed" in coder-<N>.md with evidence. The gate counts it as unresolved, so a dispute
   that persists escalates to a human, which is the correct outcome.
@@ -217,7 +222,7 @@ LOOP (round N, starting at 1)
    `security` (pipeline-security) -> .agent-pipeline/findings/security-<N>.json
    `ux-qa` (pipeline-ux-qa) -> .agent-pipeline/findings/ux-qa-<N>.json
 4. Run the gate exactly like this and nothing else decides the outcome:
-   python3 scripts/gate.py --round N --max-rounds 3 --history .agent-pipeline/history.json \\
+   python3 "${AGENT_PIPELINE_GATE:-scripts/gate.py}" --round N --max-rounds 3 --history .agent-pipeline/history.json \\
      .agent-pipeline/findings/*-N.json > .agent-pipeline/gate-N.json
    If a findings file is missing or invalid JSON, treat that stage as failed: re-run that one
    stage once, and if it fails again, ESCALATE.
@@ -230,10 +235,27 @@ LOOP (round N, starting at 1)
 FINISH
 - Write .agent-pipeline/SUMMARY.md: rounds run, decision, blocking findings resolved per round,
   the backlog (P2/P3) as a checklist, escalation reasons if any.
-- Commit .agent-pipeline/ on the branch. Push and open or update a DRAFT PR only if the task says
-  to. File the backlog as ONE follow-up issue, not one per nit.
-- Never merge yourself. In GitHub Actions the agent-pipeline workflow merges and deploys a PASS
-  result automatically once CI is green on the branch; FIX and ESCALATE results are never merged.
+- Write the pull request body to .agent-pipeline/PR-<suffix>.md (same suffix as the other run
+  files). If the repo has .github/pull_request_template.md, fill in THAT template: keep its
+  headings and order, delete its HTML comments, fill every section. Otherwise use:
+      Closes #<N>
+      ## What changed        (2-4 sentences: what a user or operator will notice)
+      ## Acceptance criteria  (every criterion from the task as "- [x]" only if verified with
+                              evidence this run, otherwise "- [ ]" plus why)
+      ## How it was tested    (the exact commands run and their result, from coder-*.md and the
+                              review findings; anything manual)
+      ## Deploy notes         (migrations, config, flags, AWS changes, order; "None" if none)
+  The first line is "Closes #<N>" when the task names an issue (use "Part of #<N>" if the work
+  covers only part of it); omit it when there is no issue. Write for a reviewer: outcome first,
+  plain language, no pipeline jargon. Never include personal names, usernames, emails, or
+  student/employee IDs. Mention the pipeline only in one closing line, e.g. "Reviewed by the agent
+  pipeline: PASS in 2 rounds."
+- List the P2/P3 backlog and anything out of scope under "Follow-up issues" in SUMMARY. Do NOT
+  create issues yourself; the owner files them.
+- Commit .agent-pipeline/ on the branch unless `git check-ignore -q .agent-pipeline` says it is
+  ignored (agent-run keeps run records out of team PRs that way). Do not push or open a PR;
+  agent-run or the workflow does.
+- Never merge.
 """ + COMMON_RULES.replace("The current round number is in\n  .agent-pipeline/round. Read it; never edit it (only the orchestrator does).", "You own .agent-pipeline/round."),
     "tools": ["read", "glob", "grep", "shell", "write", "subagent", "introspect"],
     "allowedTools": ["read", "glob", "grep", "introspect"],
@@ -241,7 +263,7 @@ FINISH
         "crew": {"availableAgents": ["pipeline-*"], "trustedAgents": ["pipeline-*"]},
         "write": {"allowedPaths": ["./.agent-pipeline/**"]},
         "shell": {"autoAllowReadonly": True,
-                  "allowedCommands": [r"^python3 scripts/gate\.py .*", r"^mkdir -p \.agent-pipeline.*"],
+                  "allowedCommands": [r"^python3 .*gate\.py .*", r"^mkdir -p \.agent-pipeline.*"],
                   "deniedCommands": [r".*\bgit\b.*(push --force|push -f|reset --hard|clean -f|rebase).*", r".*\bgh\b.*pr merge.*"]},
     },
 }
@@ -265,10 +287,17 @@ DO
   `gh issue list --state open --limit 30` and `gh issue view N` and pick ONE issue that is small,
   well specified, and not already assigned or linked to an open PR. Say why. If no issue fits,
   say so in Assumptions and keep the original task.
+- If the owner names an issue ("#123", "issue 123", a URL), read it with `gh issue view` and use
+  its acceptance criteria as the starting point.
+- Never write personal names, usernames, emails, or student/employee IDs; refer to people by role.
 - If something is ambiguous, choose the most reasonable reading and list it under Assumptions.
 
-OUTPUT exactly this, and nothing after it:
+OUTPUT exactly this, and nothing after it. The first line is the GitHub issue this work closes:
+the number the owner gave, the one you picked, or "none".
 ===REFINED TASK===
+Issue: <#N or none>
+Title: <outcome-first PR title, under 70 characters, e.g. "Chat starters stay reachable on short screens">
+
 <one sentence: what to change and where>
 
 Acceptance criteria:

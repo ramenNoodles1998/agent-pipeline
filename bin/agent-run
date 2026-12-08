@@ -120,8 +120,20 @@ if git cat-file -e HEAD:scripts/gate.py 2>/dev/null && git cat-file -e HEAD:.kir
 else
   MODE=team GATE="$PIPELINE_HOME/scripts/gate.py" SCHEMA="$PIPELINE_HOME/schemas/finding.schema.json"
   [ -f "$HOME/.kiro/agents/pipeline-orchestrator.json" ] || die "no pipeline agents in ~/.kiro/agents; link them from $PIPELINE_HOME/.kiro/agents"
+  # Leftovers from an earlier run or `agent-run install`: untracked files that are
+  # byte-identical to this toolkit's copies carry nothing, so move them aside
+  # (not delete) and carry on. Tracked or edited copies still stop the run.
+  leftover_dir="$RUNS_DIR/leftovers-$(date +%Y%m%d-%H%M%S)"
+  for f in .kiro/agents/pipeline-*.json scripts/gate.py schemas/finding.schema.json; do
+    [ -f "$f" ] || continue
+    git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 && continue
+    cmp -s "$f" "$PIPELINE_HOME/$f" || continue
+    mkdir -p "$leftover_dir/$(dirname "$f")" && mv -- "$f" "$leftover_dir/$f"
+    say "Moved identical leftover $f to $leftover_dir/"
+  done
+  rmdir .kiro/agents .kiro scripts schemas 2>/dev/null || true
   if [ -f .kiro/agents/pipeline-orchestrator.json ] || [ -f scripts/gate.py ]; then
-    die "pipeline files are on disk but not committed here. For team repos remove them (they would end up in the PR); for your own repos commit them."
+    die "pipeline files are on disk but not committed here, and they are staged or differ from $PIPELINE_HOME, so they were left in place. For team repos remove them (they would end up in the PR); for your own repos commit them."
   fi
 fi
 export AGENT_PIPELINE_GATE="$GATE" AGENT_PIPELINE_SCHEMA="$SCHEMA"

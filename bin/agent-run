@@ -16,6 +16,9 @@
 # Options: --rounds N (default 3), --repo DIR (default .), --reviewer WHO (gh pr --reviewer),
 #          --base BRANCH  branch PRs target (default: develop if the remote has it, else the
 #                         remote's default branch).
+# Node: if the repo's engines, .nvmrc or an installed Angular CLI refuse the Node on PATH,
+# agent-run installs a fitting release (checksum-verified) into ~/.cache/agent-run/node and
+# puts it on PATH for the run. AGENT_RUN_NODE=system skips this.
 #
 # Two modes, picked automatically:
 #   team  the repo does not carry the pipeline (e.g. Boise-State-Development repos). Agents come
@@ -42,7 +45,55 @@ MAX_ATTEMPTS=4
 die() { echo "agent-run: $*" >&2; exit 1; }
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
-usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,/^[^#]/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# Put a Node on PATH that the repo's toolchain accepts, before any agent runs. Without this
+# each stage finds out on its own (Angular CLI exits 3 below its engines range) and downloads
+# a copy into /tmp. Installs go to a checksum-verified cache and are reused across runs.
+# Sets NODE_NOTE for the orchestrator's prompt. AGENT_RUN_NODE=system skips the check.
+NODE_NOTE=""
+ensure_node() {
+  [ "${AGENT_RUN_NODE:-}" = system ] && return 0
+  local cache="${AGENT_RUN_NODE_CACHE:-$HOME/.cache/agent-run/node}" arch plat res pick dir url tmp sum
+  case "$(uname -m)" in x86_64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) return 0 ;; esac
+  plat="linux-$arch"; [ "$(uname -s)" = Darwin ] && plat="darwin-$arch"
+  res="$(python3 "$PIPELINE_HOME/scripts/pick_node.py" --repo . --cache "$cache" --platform "$plat" 2>/dev/null)" || return 0
+  [ "$(jq -r .ok <<<"$res")" = true ] && return 0
+  local need; need="$(jq -r '[.need[] | "\(.range) (\(.source))"] | join("; ")' <<<"$res")"
+  pick="$(jq -r '.pick // empty' <<<"$res")"
+  if [ -z "$pick" ]; then
+    echo "agent-run: Node $(jq -r '.current // "none"' <<<"$res") does not meet $need, and no fitting release was found: $(jq -r '.error // ""' <<<"$res")" >&2
+    NODE_NOTE="
+NODE: the Node on PATH does not meet $need and agent-run could not provide one. Say so in the
+summary for any JS build or test you could not run; do not download Node yourself."
+    return 0
+  fi
+  dir="$cache/node-v$pick-$plat"
+  if [ ! -x "$dir/bin/node" ]; then
+    say "Node $(jq -r '.current // "none"' <<<"$res") does not meet $need; installing v$pick into $cache"
+    url="https://nodejs.org/dist/v$pick"; tmp="$(mktemp -d)"
+    if curl -fsSL -o "$tmp/node.tar.xz" "$url/node-v$pick-$plat.tar.xz" \
+       && curl -fsSL -o "$tmp/SHASUMS256.txt" "$url/SHASUMS256.txt" \
+       && sum="$(awk -v f="node-v$pick-$plat.tar.xz" '$2==f{print $1}' "$tmp/SHASUMS256.txt")" \
+       && [ -n "$sum" ] && echo "$sum  $tmp/node.tar.xz" | sha256sum -c --status 2>/dev/null \
+       && mkdir -p "$cache" && tar -xJf "$tmp/node.tar.xz" -C "$tmp" \
+       && mv "$tmp/node-v$pick-$plat" "$dir"; then
+      rm -rf "$tmp"
+    else
+      rm -rf "$tmp"
+      echo "agent-run: could not download or verify Node v$pick; continuing with $(node -v 2>/dev/null || echo 'no node')" >&2
+      NODE_NOTE="
+NODE: the Node on PATH does not meet $need and agent-run could not install v$pick. Say so in
+the summary for any JS build or test you could not run; do not download Node yourself."
+      return 0
+    fi
+  fi
+  export PATH="$dir/bin:$PATH"
+  say "Node:    v$pick from $dir (repo needs $need)"
+  NODE_NOTE="
+NODE: agent-run put Node v$pick on PATH because the repo needs $need. Use it as is; do not
+download or install another Node."
+}
 
 # Prints the refined task, or nothing if the refiner failed or returned no task.
 refine_task() {
@@ -201,6 +252,7 @@ else
   start="$(git rev-parse HEAD)"
 fi
 git switch -q -c "$BRANCH" "$start"
+ensure_node
 
 say "Repo:    $(pwd)"
 say "Mode:    $MODE$( [ "$ORG" = 1 ] && echo ' (Boise-State-Development conventions)')"
@@ -226,7 +278,7 @@ Run reviews only after the coder's commit exists. Do not push.
 Run the gate as: python3 ${GATE} ... (instead of scripts/gate.py). Findings follow ${SCHEMA}.
 Write the PR body to .agent-pipeline/PR-${SUFFIX}.md.${ISSUE:+ This work closes issue #${ISSUE}.}
 When you start a review stage, tell it to read the findings schema; never describe the JSON format
-yourself.${TEAM_NOTE}"
+yourself.${TEAM_NOTE}${NODE_NOTE}"
 RESUME="
 
 RESUME: a previous attempt of this exact run was interrupted by service throttling.

@@ -78,6 +78,7 @@ agent-run status                        # is a run going? tail of the latest log
 - **Logs:** written to `~/.agent-runs/<repo>-<run>.log`. Use `tail -f` to watch a run.
 - **Pushing:** nothing is pushed unless you pass `--pr`.
 - **Throttling:** if Kiro throttles the run, it waits 2, 4, then 6 minutes and resumes from the files the run saved.
+- **Node:** before the agents start, agent-run checks the Node on PATH against the repo's `.nvmrc`/`.node-version`, the `engines.node` of tracked `package.json` files, and installed CLIs that enforce their range (Angular CLI). If it falls short, a fitting release (same major when possible, checksum-verified) is installed once into `~/.cache/agent-run/node` and put on PATH for the run, and the agents are told not to install their own. `AGENT_RUN_NODE=system` skips the check.
 - **Account:** it uses whatever account `kiro-cli whoami` shows. Make sure that account is the one that should pay for this repo.
 
 Tips:

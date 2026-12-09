@@ -388,3 +388,31 @@ def test_crew_install_passes_approve_repos(capsys):
                     "--auto-merge-repo", "servicedown"]) == 0
     out = capsys.readouterr().out
     assert "--approve-repo servicedown --auto-merge-repo servicedown" in out
+
+
+def test_settle_mergeable_waits_out_unknown(monkeypatch):
+    answers = iter(["UNKNOWN", "MERGEABLE"])
+    monkeypatch.setattr(dr.time, "sleep", lambda s: None)
+    monkeypatch.setattr(dr, "gh_json", lambda a: {"mergeable": next(answers)})
+    assert dr.settle_mergeable("o/r", 1) == "MERGEABLE"
+    monkeypatch.setattr(dr, "gh_json", lambda a: {"mergeable": "UNKNOWN"})
+    assert dr.settle_mergeable("o/r", 1, tries=2) == "UNKNOWN"
+
+
+def test_max_prs_counts_carried_over_reviews(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("DEPENDABOT_REVIEW_HOME", str(tmp_path))
+    items = [{"repository": {"nameWithOwner": "o/r"}, "number": n, "title": "t", "url": "u",
+              "updatedAt": str(n), "isDraft": False} for n in range(1, 6)]
+    monkeypatch.setattr(dr, "search", lambda *a: items)
+    monkeypatch.setattr(dr.shutil, "which", lambda t: "/bin/" + t)
+    monkeypatch.setattr(dr, "gh_json", lambda a: {"headRefOid": "s" + a[2]})
+    seen = []
+
+    def fake_review(i, args, run_dir, prev):
+        seen.append(i["number"])
+        return {"repo": "o/r", "number": i["number"], "url": "u", "title": "t", "sha": "s",
+                "status": "NO_CRITICALS", "carried_from": "old"}
+
+    monkeypatch.setattr(dr, "review_one", fake_review)
+    assert dr.main(["--max-prs", "2"]) == 0
+    assert seen == [1, 2]

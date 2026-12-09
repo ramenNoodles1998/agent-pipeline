@@ -488,12 +488,26 @@ def pr_diff(repo: str, number: int) -> str:
     return p.stdout if p.returncode == 0 else ""
 
 
+def settle_mergeable(repo: str, number: int, tries: int = 4, wait: float = 5.0) -> str:
+    """GitHub computes `mergeable` lazily and reports UNKNOWN right after the base branch moves
+    (for example after this run merged another PR). Ask again a few times before giving up."""
+    state = "UNKNOWN"
+    for _ in range(tries):
+        time.sleep(wait)
+        state = gh_json(["pr", "view", str(number), "--repo", repo, "--json", "mergeable"]).get("mergeable")
+        if state != "UNKNOWN":
+            break
+    return state
+
+
 def review_one(item: dict, args, run_dir: Path, prev: dict | None = None) -> dict:
     repo, number = item["repository"]["nameWithOwner"], item["number"]
     pr = gh_json(["pr", "view", str(number), "--repo", repo, "--json",
                   ("number,title,body,url,headRefOid,baseRefName,baseRefOid,files,additions,deletions,"
                    "mergeable,isDraft,labels")])
     head_sha = pr["headRefOid"]
+    if (args.approve_repo or args.auto_merge_repo) and pr.get("mergeable") == "UNKNOWN":
+        pr["mergeable"] = settle_mergeable(repo, number)
     checks = sh(["gh", "pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"],
                 check=False)
     try:
@@ -673,8 +687,7 @@ def cmd_review(args) -> int:
                  "title": i["title"], "status": "ERROR", "error": str(detail).strip()[:300], "sha": head}
         results.append(r)
         if r["status"] in ("NO_CRITICALS", "NEEDS_HUMAN"):
-            if not r.get("carried_from"):
-                reviewed += 1  # --max-prs counts model runs; carried-over reviews cost nothing
+            reviewed += 1  # --max-prs counts every PR the run reviews or acts on, carried over or not
             state[key] = {"sha": r["sha"], "status": r["status"], "merge": r.get("merge"),
                           "approve": r.get("approve"),
                           "at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -739,7 +752,7 @@ def main(argv: list[str]) -> int:
                    help="squash-merge safe PRs (no criticals, patch/minor, CI green) in this repo; repeatable")
     p.add_argument("--list", action="store_true", help="list PRs and last verdicts; run nothing")
     p.add_argument("--force", action="store_true", help="review even if this head commit was reviewed")
-    p.add_argument("--max-prs", type=int, default=10, help="most PRs to review per run (default 10)")
+    p.add_argument("--max-prs", type=int, default=10, help="most PRs to review or act on per run (default 10)")
     p.add_argument("--budget-minutes", type=int, default=50, help="stop starting reviews after this")
     p.add_argument("--agent-timeout", type=int, default=900, help="seconds per PR review (default 900)")
     p.add_argument("--search-limit", type=int, default=200)

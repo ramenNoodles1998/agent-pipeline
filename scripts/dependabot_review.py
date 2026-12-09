@@ -8,7 +8,8 @@ For each open Dependabot PR whose head commit has not been reviewed yet:
      It never installs or runs the project; CI already did that.
   3. Let gate.py rank the findings. No P0/P1 means "no criticals"; P2/P3 are listed as nits.
   4. Write a report under ~/.agent-runs/dependabot/<date>/ and, with --post, keep one comment on
-     the PR up to date. It never approves, merges, or closes anything.
+     the PR up to date. It approves or merges only in repos you name with --approve-repo or
+     --auto-merge-repo, and it never closes anything.
 
 Usage:
   dependabot-review                      review new PRs, write reports, post nothing
@@ -17,14 +18,20 @@ Usage:
   dependabot-review --repo servicedown   only this repo (repeatable)
   dependabot-review --max-prs 5 --budget-minutes 50 --model claude-sonnet-5.5
   dependabot-review --force              review again even if this head commit was reviewed
+  dependabot-review --post --approve-repo servicedown      also approve safe PRs there, as you (repeatable)
   dependabot-review --post --auto-merge-repo servicedown   also merge safe PRs in that repo (repeatable)
-  dependabot-review crew-install [--post] [--auto-merge-repo R] [--cron "0 7 * * 1-5"]   schedule it in Kiro Crew
+  dependabot-review crew-install [--post] [--approve-repo R] [--auto-merge-repo R] [--cron "0 7 * * 1-5"]
 
 Auto-merge (only for repos named with --auto-merge-repo) squash-merges a PR when ALL hold: the
 verdict is no criticals, every bump is a patch or minor, CI passed with at least one check, the PR
 is not a draft and has no conflicts. It uses `gh pr merge --auto --match-head-commit <reviewed sha>`,
 so GitHub still enforces branch protection (a required review keeps it waiting for a human), and a
-commit pushed after the review cannot be merged by this run. It never approves.
+commit pushed after the review cannot be merged by this run.
+
+Approve (only for repos named with --approve-repo) submits an APPROVE review under the gh login,
+pinned to the reviewed commit, on the same conditions as auto-merge. The review text says it is
+automated. With --approve-repo and --auto-merge-repo on the same repo, it approves first and then
+merges, so a one-approval rule is met by this account.
 
 Environment: DEPENDABOT_REVIEW_HOME (default ~/.agent-runs/dependabot) holds state and reports;
 DEPENDABOT_REVIEW_CACHE (default ~/.cache/dependabot-review) holds clones and worktrees.
@@ -209,7 +216,7 @@ def clean(text: str, limit: int = 1500) -> str:
 def render(pr: dict, bumps: list[dict], ci: dict, gate: dict, notes: str, head_sha: str,
            carried_from: str | None = None) -> str:
     v = gate["verdict"]
-    head = ("✅ **No criticals.** Nothing P0/P1 found; a human still approves and merges."
+    head = ("✅ **No criticals.** Nothing P0/P1 found."
             if v == "NO_CRITICALS" else "⚠️ **Needs a human.** P0/P1 findings below.")
     lines = [MARKER, f"<!-- sha={head_sha} -->", "### Dependency review", "", head, ""]
     if bumps:
@@ -246,7 +253,7 @@ def render(pr: dict, bumps: list[dict], ci: dict, gate: dict, notes: str, head_s
         lines += [f"Dependabot rebased this PR. The change is identical to the one reviewed at "
                   f"{carried_from[:7]}, so that review still applies; CI is from {head_sha[:7]}.", ""]
     lines.append(f"<sub>Automated, read-only review at {head_sha[:7]} by the agent pipeline "
-                 "(dependabot-review). It never approves or merges.</sub>")
+                 "(dependabot-review).</sub>")
     return "\n".join(lines) + "\n"
 
 
@@ -403,14 +410,15 @@ SAFE_JUMPS = {"patch", "minor"}
 _COUNT = re.compile(r"with (\d+) updates?\b")
 
 
-def merge_blockers(repo: str, allowed: set[str], pr: dict, bumps: list[dict], ci: dict, gate: dict) -> list[str]:
-    """Reasons this PR must not be auto-merged. Empty list means it may be."""
+def merge_blockers(repo: str, allowed: set[str], pr: dict, bumps: list[dict], ci: dict, gate: dict,
+                   flag: str = "--auto-merge-repo") -> list[str]:
+    """Reasons this PR must not be auto-merged (or auto-approved). Empty list means it may be."""
     why = []
     m = _COUNT.search(pr.get("title") or "")
     if m and int(m.group(1)) != len(bumps):
         why.append(f"title says {m.group(1)} updates but {len(bumps)} were read")
     if repo not in allowed:
-        why.append("repo not in --auto-merge-repo")
+        why.append(f"repo not in {flag}")
     if gate["verdict"] != "NO_CRITICALS":
         why.append("review found P0/P1")
     if not bumps:
@@ -425,6 +433,32 @@ def merge_blockers(repo: str, allowed: set[str], pr: dict, bumps: list[dict], ci
     if pr.get("mergeable") != "MERGEABLE":
         why.append(f"mergeable is {pr.get('mergeable')}")
     return why
+
+
+APPROVE_BODY = ("Automated approval by dependabot-review, submitted under this account. A read-only "
+                "review of commit {sha} found no P0/P1; every bump is a patch or minor; CI passed. "
+                "See the dependency review comment for details.")
+
+
+def approve(repo: str, number: int, head_sha: str) -> str:
+    """Approve the reviewed commit as the gh login. Returns a short status line."""
+    me = gh_json(["api", "user"])["login"]
+    reviews = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/reviews"]) or []
+    flat = [r for page in reviews for r in (page if isinstance(page, list) else [page])]
+    mine = [r for r in flat if (r.get("user") or {}).get("login") == me and r.get("state") != "COMMENTED"]
+    if mine and mine[-1].get("state") == "APPROVED" and mine[-1].get("commit_id") == head_sha:
+        return "already approved"
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump({"commit_id": head_sha, "event": "APPROVE",
+                   "body": APPROVE_BODY.format(sha=head_sha[:7])}, fh)
+    try:
+        p = sh(["gh", "api", "--method", "POST", f"repos/{repo}/pulls/{number}/reviews",
+                "--input", fh.name], check=False)
+    finally:
+        os.unlink(fh.name)
+    if p.returncode == 0:
+        return "approved"
+    return f"approve failed: {(p.stderr or p.stdout).strip()[:200]}"
 
 
 def merge(repo: str, number: int, head_sha: str) -> str:
@@ -500,11 +534,31 @@ def review_one(item: dict, args, run_dir: Path, prev: dict | None = None) -> dic
                   report=str(stem.with_suffix(".md")))
     if args.post:
         result["comment"] = post_comment(repo, number, body)
+    if args.approve_repo:
+        why = merge_blockers(repo, full_names(args.org, args.approve_repo), pr, bumps, ci, gate,
+                             flag="--approve-repo")
+        result["approve"] = approve(repo, number, head_sha) if not why else "not approved: " + "; ".join(why)
     if args.auto_merge_repo:
-        allowed = {r if "/" in r else f"{args.org}/{r}" for r in args.auto_merge_repo}
-        why = merge_blockers(repo, allowed, pr, bumps, ci, gate)
+        why = merge_blockers(repo, full_names(args.org, args.auto_merge_repo), pr, bumps, ci, gate)
         result["merge"] = merge(repo, number, head_sha) if not why else "not merged: " + "; ".join(why)
     return result
+
+
+def full_names(org: str, repos: list[str]) -> set[str]:
+    return {r if "/" in r else f"{org}/{r}" for r in repos}
+
+
+def action_pending(entry: dict, repo: str, args) -> bool:
+    """A PR reviewed earlier at this commit that --approve-repo / --auto-merge-repo has not acted
+    on yet, for example because the flag was added after the review. Re-evaluated from the stored
+    review, without a model run."""
+    if entry.get("status") != "NO_CRITICALS":
+        return False
+    want_approve = repo in full_names(args.org, args.approve_repo)
+    want_merge = repo in full_names(args.org, args.auto_merge_repo)
+    approved = str(entry.get("approve") or "").startswith(("approved", "already approved"))
+    merged = str(entry.get("merge") or "").startswith(("merged", "merge queued"))
+    return (want_approve and not approved) or (want_merge and not merged)
 
 
 def review_with_agent(repo: str, number: int, pr: dict, head_sha: str, bumps: list[dict], ci: dict,
@@ -541,11 +595,12 @@ def digest(results: list[dict], posted: bool) -> str:
     rows = sorted(results, key=lambda r: (order.get(r["status"], 9), r["repo"], r["number"]))
     out = [f"# Dependabot review {dt.date.today()}", "",
            f"{len(results)} PR(s) reviewed or checked this run. Comments posted: {'yes' if posted else 'no'}.", "",
-           "| Verdict | PR | Blocking | Nits | Merge | Title |", "|---|---|---|---|---|---|"]
+           "| Verdict | PR | Blocking | Nits | Approve | Merge | Title |", "|---|---|---|---|---|---|---|"]
     for r in rows:
         status = r["status"] + (" (carried over)" if r.get("carried_from") else "")
         out.append(f"| {status} | [{r['repo'].split('/')[-1]}#{r['number']}]({r['url']}) | "
-                   f"{r.get('blocking', '')} | {r.get('nits', '')} | {r.get('merge', '')} | {r['title'][:70]} |")
+                   f"{r.get('blocking', '')} | {r.get('nits', '')} | {r.get('approve', '')} | "
+                   f"{r.get('merge', '')} | {r['title'][:70]} |")
     errs = [r for r in rows if r["status"] == "ERROR"]
     if errs:
         out += ["", f"Errors (retried next run, at most {MAX_ERRORS} times per commit):"] + [f"- {r['repo']}#{r['number']}: {r['error']}" for r in errs]
@@ -603,7 +658,8 @@ def cmd_review(args) -> int:
         try:
             head = gh_json(["pr", "view", str(i["number"]), "--repo", i["repository"]["nameWithOwner"],
                             "--json", "headRefOid"])["headRefOid"]
-            if not needs_review(state, key, head, args.force):
+            if not needs_review(state, key, head, args.force) and not action_pending(
+                    state.get(key, {}), i["repository"]["nameWithOwner"], args):
                 continue
             if gave_up(state, key, head, args.force):
                 log(f"{key}: review failed {MAX_ERRORS} times at {head[:7]}; skipped until Dependabot "
@@ -620,6 +676,7 @@ def cmd_review(args) -> int:
             if not r.get("carried_from"):
                 reviewed += 1  # --max-prs counts model runs; carried-over reviews cost nothing
             state[key] = {"sha": r["sha"], "status": r["status"], "merge": r.get("merge"),
+                          "approve": r.get("approve"),
                           "at": dt.datetime.now().isoformat(timespec="seconds"),
                           "report": r.get("report"), "change_sig": r.get("change_sig"),
                           "reviewed_sha": r.get("reviewed_sha"),
@@ -639,7 +696,8 @@ def cmd_review(args) -> int:
 
 def cmd_crew_install(args) -> int:
     exe = PIPELINE_HOME / "bin" / "dependabot-review"
-    merge_flags = [x for r in args.auto_merge_repo for x in ("--auto-merge-repo", r)]
+    merge_flags = ([x for r in args.approve_repo for x in ("--approve-repo", r)]
+                   + [x for r in args.auto_merge_repo for x in ("--auto-merge-repo", r)])
     command = shlex.join([str(exe), *(["--post"] if args.post else []), *merge_flags, "--max-prs", str(args.max_prs),
                           "--budget-minutes", "50"])
     crew = shutil.which("kirocrew")
@@ -666,6 +724,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--cron", default="0 7 * * 1-5", help="cron expression (default weekdays 07:00)")
         p.add_argument("--timezone", default="America/Boise")
         p.add_argument("--post", action="store_true", help="the job posts PR comments")
+        p.add_argument("--approve-repo", action="append", default=[], help="repo the job may approve in")
         p.add_argument("--auto-merge-repo", action="append", default=[], help="repo the job may auto-merge in")
         p.add_argument("--max-prs", type=int, default=10)
         p.add_argument("--print-only", action="store_true", help="show the kirocrew command, run nothing")
@@ -674,6 +733,8 @@ def main(argv: list[str]) -> int:
     p.add_argument("--org", default=ORG)
     p.add_argument("--repo", action="append", default=[], help="limit to a repo name (repeatable)")
     p.add_argument("--post", action="store_true", help="post or update one comment per PR")
+    p.add_argument("--approve-repo", action="append", default=[], metavar="REPO",
+                   help="approve safe PRs (same conditions as auto-merge) in this repo as the gh login; repeatable")
     p.add_argument("--auto-merge-repo", action="append", default=[], metavar="REPO",
                    help="squash-merge safe PRs (no criticals, patch/minor, CI green) in this repo; repeatable")
     p.add_argument("--list", action="store_true", help="list PRs and last verdicts; run nothing")

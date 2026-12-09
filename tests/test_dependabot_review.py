@@ -304,3 +304,87 @@ def test_render_says_when_review_was_carried():
     body = dr.render({}, [], dr.ci_summary([]), dr.verdict([]), "", "b" * 40, carried_from="a" * 40)
     assert "identical to the one reviewed at aaaaaaa" in body
     assert "rebased" not in dr.render({}, [], dr.ci_summary([]), dr.verdict([]), "", "b" * 40)
+
+
+# --------------------------------------------------------------------------- approve
+
+def _fake_gh(monkeypatch, reviews, rc=0):
+    calls, bodies = [], []
+
+    class P:
+        returncode, stdout, stderr = rc, "", "" if rc == 0 else "HTTP 422"
+
+    def gh_json(args):
+        return {"login": "me"} if args[:2] == ["api", "user"] else [reviews]
+
+    def sh(cmd, **kw):
+        calls.append(cmd)
+        bodies.append(json.loads(Path(cmd[cmd.index("--input") + 1]).read_text()))
+        return P()
+
+    monkeypatch.setattr(dr, "gh_json", gh_json)
+    monkeypatch.setattr(dr, "sh", sh)
+    return calls, bodies
+
+
+def test_approve_pins_commit_and_says_automated(monkeypatch):
+    calls, bodies = _fake_gh(monkeypatch, [])
+    assert dr.approve("o/r", 5, "abc1234def") == "approved"
+    assert calls[0][:5] == ["gh", "api", "--method", "POST", "repos/o/r/pulls/5/reviews"]
+    assert bodies[0]["event"] == "APPROVE" and bodies[0]["commit_id"] == "abc1234def"
+    assert "Automated approval" in bodies[0]["body"] and "@" not in bodies[0]["body"]
+
+
+def test_approve_skips_when_already_approved_at_this_commit(monkeypatch):
+    calls, _ = _fake_gh(monkeypatch, [{"user": {"login": "me"}, "state": "APPROVED", "commit_id": "s1"}])
+    assert dr.approve("o/r", 5, "s1") == "already approved"
+    assert calls == []
+
+
+def test_approve_again_after_new_commit_or_others_review(monkeypatch):
+    calls, _ = _fake_gh(monkeypatch, [{"user": {"login": "me"}, "state": "APPROVED", "commit_id": "old"},
+                                      {"user": {"login": "someone"}, "state": "APPROVED", "commit_id": "s1"}])
+    assert dr.approve("o/r", 5, "s1") == "approved" and len(calls) == 1
+
+
+def test_approve_reports_failure(monkeypatch):
+    _fake_gh(monkeypatch, [], rc=1)
+    assert dr.approve("o/r", 5, "s1").startswith("approve failed")
+
+
+def test_approve_blockers_name_their_flag():
+    why = _merge_case(allowed=set())
+    assert "repo not in --auto-merge-repo" in why
+    c = dr.merge_blockers("o/r", set(), {"isDraft": False, "mergeable": "MERGEABLE"},
+                          dr.parse_bumps("Bump x from 1.2.3 to 1.3.0", ""),
+                          dr.ci_summary([{"name": "a", "bucket": "pass"}]), dr.verdict([]), flag="--approve-repo")
+    assert c == ["repo not in --approve-repo"]
+
+
+def _args(**kw):
+    import argparse
+    a = argparse.Namespace(org="o", approve_repo=[], auto_merge_repo=[])
+    a.__dict__.update(kw)
+    return a
+
+
+@pytest.mark.parametrize("entry,args,pending", [
+    ({"status": "NO_CRITICALS"}, _args(approve_repo=["r"]), True),
+    ({"status": "NO_CRITICALS", "approve": "approved"}, _args(approve_repo=["r"]), False),
+    ({"status": "NO_CRITICALS", "approve": "not approved: CI is fail"}, _args(approve_repo=["r"]), True),
+    ({"status": "NEEDS_HUMAN"}, _args(approve_repo=["r"]), False),
+    ({"status": "NO_CRITICALS"}, _args(approve_repo=["other"]), False),
+    ({"status": "NO_CRITICALS", "approve": "approved"}, _args(approve_repo=["r"], auto_merge_repo=["r"]), True),
+    ({"status": "NO_CRITICALS", "approve": "approved", "merge": "merged"},
+     _args(approve_repo=["r"], auto_merge_repo=["r"]), False),
+    ({"status": "NO_CRITICALS"}, _args(), False),
+])
+def test_action_pending(entry, args, pending):
+    assert dr.action_pending(entry, "o/r", args) is pending
+
+
+def test_crew_install_passes_approve_repos(capsys):
+    assert dr.main(["crew-install", "--print-only", "--approve-repo", "servicedown",
+                    "--auto-merge-repo", "servicedown"]) == 0
+    out = capsys.readouterr().out
+    assert "--approve-repo servicedown --auto-merge-repo servicedown" in out

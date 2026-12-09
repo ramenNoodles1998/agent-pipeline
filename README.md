@@ -132,7 +132,7 @@ gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → 
   - P2/P3 never block; P0/P1 without evidence are downgraded to P2 by `gate.py`.
 - **Output:** reports and a `DIGEST-*.md` go to `~/.agent-runs/dependabot/<date>/`, and the
   digest is also printed. With `--post`, each PR gets one comment that later runs edit in place.
-  The comment strips @mentions and emails from model text. The tool never approves or closes a PR.
+  The comment strips @mentions and emails from model text. The tool never closes a PR.
 - **Auto-merge, opt-in per repo:** `--auto-merge-repo NAME` (repeatable) squash-merges a PR in that
   repo only when all of these hold:
   - the verdict is No criticals
@@ -145,13 +145,23 @@ gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → 
   still applies, so a required review keeps the PR waiting for a person, and a commit pushed after
   the review cannot be merged. The digest's Merge column says what happened and why.
 
+- **Approve, opt-in per repo:** `--approve-repo NAME` (repeatable) submits an APPROVE review
+  under your `gh` login, on the same conditions as auto-merge. The review is pinned to the
+  reviewed commit (`commit_id`), and its text says it is an automated approval. It skips PRs you
+  already approved at that commit. With `--approve-repo` and `--auto-merge-repo` on the same repo,
+  it approves first and then merges, which satisfies a one-approval, code-owner rule when your
+  account is a code owner. If you add the flag after a PR was reviewed, the next run acts on the
+  stored review without a model run. Your approval is your name on the merge: use it only where
+  the team agrees.
+
 ```bash
 dependabot-review --list                 # open Dependabot PRs and their last verdict; runs nothing
 dependabot-review                        # review new PRs; reports only
 dependabot-review --post                 # also post or update the PR comment
 dependabot-review --post --auto-merge-repo servicedown   # also merge safe PRs in servicedown
+dependabot-review --repo servicedown --post --approve-repo servicedown --auto-merge-repo servicedown  # approve, then merge
 dependabot-review --repo servicedown --max-prs 3 --model claude-sonnet-5.5
-dependabot-review crew-install --post [--auto-merge-repo R]  # schedule it in Kiro Crew, weekdays 07:00 America/Boise
+dependabot-review crew-install --post [--approve-repo R] [--auto-merge-repo R]  # schedule it in Kiro Crew, weekdays 07:00 America/Boise
 ```
 
 Install: `ln -s ~/work/agent-pipeline/bin/dependabot-review ~/.local/bin/` and

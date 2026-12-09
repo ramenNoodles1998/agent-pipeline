@@ -114,12 +114,22 @@ gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → 
   `npm audit --package-lock-only` or the OSV API and compares engine requirements with the repo's
   Node or .NET version. It never installs, builds, or runs the project or the new package, because
   CI already did, and its deny list blocks npm/npx/yarn/pnpm/pip/uv/dotnet builds, AWS, and every
-  PR write. It writes only `findings.json` and `notes.md`.
+  PR write. It writes only `findings.json`, `notes.md`, and files under `.dependabot-review/scratch/`.
 - **Verdict:** no P0/P1 (after the gate downgrades blockers that have no evidence) means
   **No criticals**. P2/P3 are listed as nits and never block.
-- **Once per commit:** `~/.agent-runs/dependabot/state.json` records the head SHA each PR was
-  reviewed at, so a PR is reviewed again only after Dependabot pushes. PRs whose CI is still
-  running, and PRs whose review failed, are retried on the next run.
+- **Lenses:** functionality (breaking changes the repo hits, engine ranges), security
+  (advisories, lockfile surprises, install scripts), maintainability, and code quality of the
+  change itself (lockfile matches the manifest, pinning style matches the repo, no duplicate
+  copies, no unrelated files).
+- **No loops, no repeat spend.** The same ideas as `agent-run`'s gate, for a single pass:
+  - One agent pass per PR commit. `~/.agent-runs/dependabot/state.json` records the head SHA, so
+    a PR is reviewed again only after Dependabot pushes.
+  - When Dependabot only rebases (same added/removed lines, new base), the earlier findings are
+    reused with fresh CI and no model run. The digest marks these "carried over". `--force` reviews anyway.
+  - A review that fails is retried at most 3 times per commit, then skipped until the commit
+    changes (or `--force`). PRs whose CI is still running wait for the next run.
+  - The PR comment is edited only when the review text changes, so rebases don't re-notify.
+  - P2/P3 never block; P0/P1 without evidence are downgraded to P2 by `gate.py`.
 - **Output:** reports and a `DIGEST-*.md` go to `~/.agent-runs/dependabot/<date>/`, and the
   digest is also printed. With `--post`, each PR gets one comment that later runs edit in place.
   The comment strips @mentions and emails from model text. The tool never approves or closes a PR.

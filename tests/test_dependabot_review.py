@@ -164,9 +164,10 @@ def test_reviewer_can_still_read(cmd):
     assert not any(d.fullmatch(cmd) for d in DENY), cmd
 
 
-def test_agent_writes_only_its_two_files():
+def test_agent_writes_only_its_outputs_and_scratch():
     assert AGENT["toolsSettings"]["write"]["allowedPaths"] == [
-        "./.dependabot-review/findings.json", "./.dependabot-review/notes.md"]
+        "./.dependabot-review/findings.json", "./.dependabot-review/notes.md",
+        "./.dependabot-review/scratch/**"]
     assert "shell" not in AGENT["allowedTools"] and "write" not in AGENT["allowedTools"]
 
 
@@ -244,3 +245,62 @@ def test_count_mismatch_blocks_merge():
     assert any("title says 9" in w for w in why)
     ok = _merge_case(pr={"isDraft": False, "mergeable": "MERGEABLE", "title": "Bump the g group with 1 update"})
     assert ok == []
+
+
+# --------------------------------------------------------------------------- rebase carry-over, error cap
+
+DIFF_A = """diff --git a/frontend/package.json b/frontend/package.json
+index 1111111..2222222 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -10,7 +10,7 @@
+   "devDependencies": {
+-    "jsdom": "^30.1.3",
++    "jsdom": "^31.0.1",
+     "vitest": "^5.1.1"
+"""
+
+
+def test_change_signature_ignores_rebase_noise():
+    rebased = (DIFF_A.replace("1111111..2222222", "3333333..4444444")
+               .replace("@@ -10,7 +10,7 @@", "@@ -12,7 +12,7 @@")
+               .replace('     "vitest": "^5.1.1"', '     "vitest": "^5.2.0"'))
+    assert dr.change_signature(DIFF_A) == dr.change_signature(rebased)
+
+
+def test_change_signature_sees_a_different_change():
+    assert dr.change_signature(DIFF_A) != dr.change_signature(DIFF_A.replace("^31.0.1", "^31.0.2"))
+    assert dr.change_signature("") is None
+
+
+def test_carry_over_needs_same_sig_and_saved_findings():
+    prev = {"change_sig": "abc", "agent_findings": [], "notes": "n", "reviewed_sha": "a" * 40}
+    assert dr.carry_over(prev, "abc") is prev
+    assert dr.carry_over(prev, "abc", force=True) is None
+    assert dr.carry_over(prev, "xyz") is None
+    assert dr.carry_over(prev, None) is None
+    assert dr.carry_over({"change_sig": "abc"}, "abc") is None  # state from before this feature
+
+
+def test_error_cap_per_commit():
+    state = {}
+    for n in range(1, dr.MAX_ERRORS + 1):
+        assert not dr.gave_up(state, "k", "s1")
+        assert dr.record_error(state, "k", "s1", "boom") == n
+    assert dr.gave_up(state, "k", "s1")
+    assert not dr.gave_up(state, "k", "s1", force=True)
+    assert not dr.gave_up(state, "k", "s2")  # Dependabot pushed: try again
+    assert dr.record_error(state, "k", "s2", "boom") == 1
+
+
+def test_same_review_ignores_shas_only():
+    a = dr.render({}, [], dr.ci_summary([]), dr.verdict([]), "notes", "a" * 40)
+    b = dr.render({}, [], dr.ci_summary([]), dr.verdict([]), "notes", "b" * 40)
+    assert dr.same_review(a, b)
+    assert not dr.same_review(a, a.replace("notes", "other notes"))
+
+
+def test_render_says_when_review_was_carried():
+    body = dr.render({}, [], dr.ci_summary([]), dr.verdict([]), "", "b" * 40, carried_from="a" * 40)
+    assert "identical to the one reviewed at aaaaaaa" in body
+    assert "rebased" not in dr.render({}, [], dr.ci_summary([]), dr.verdict([]), "", "b" * 40)

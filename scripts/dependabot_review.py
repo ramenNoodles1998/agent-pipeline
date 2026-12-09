@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -55,6 +56,7 @@ AGENT = "pipeline-dep-reviewer"
 SCHEMA = PIPELINE_HOME / "schemas" / "finding.schema.json"
 MARKER = "<!-- dependabot-review -->"
 CREW_KEY = "agent-pipeline:dependabot-review"
+MAX_ERRORS = 3  # failed reviews of one head commit before the run stops retrying it
 SEVERITIES = ("P0", "P1", "P2", "P3")
 CATEGORIES = ("architecture", "functionality", "security", "semantic", "maintainability",
               "ux", "accessibility", "qa")
@@ -204,7 +206,8 @@ def clean(text: str, limit: int = 1500) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def render(pr: dict, bumps: list[dict], ci: dict, gate: dict, notes: str, head_sha: str) -> str:
+def render(pr: dict, bumps: list[dict], ci: dict, gate: dict, notes: str, head_sha: str,
+           carried_from: str | None = None) -> str:
     v = gate["verdict"]
     head = ("✅ **No criticals.** Nothing P0/P1 found; a human still approves and merges."
             if v == "NO_CRITICALS" else "⚠️ **Needs a human.** P0/P1 findings below.")
@@ -239,6 +242,9 @@ def render(pr: dict, bumps: list[dict], ci: dict, gate: dict, notes: str, head_s
     block("Nits and follow-ups (P2/P3, do not block)", gate["backlog"])
     if notes.strip():
         lines += ["**Reviewer notes**", "", clean(notes.strip(), 2000), ""]
+    if carried_from and carried_from != head_sha:
+        lines += [f"Dependabot rebased this PR. The change is identical to the one reviewed at "
+                  f"{carried_from[:7]}, so that review still applies; CI is from {head_sha[:7]}.", ""]
     lines.append(f"<sub>Automated, read-only review at {head_sha[:7]} by the agent pipeline "
                  "(dependabot-review). It never approves or merges.</sub>")
     return "\n".join(lines) + "\n"
@@ -255,6 +261,39 @@ def load_state(path: Path) -> dict:
 
 def needs_review(state: dict, key: str, sha: str, force: bool = False) -> bool:
     return force or state.get(key, {}).get("sha") != sha
+
+
+def gave_up(state: dict, key: str, sha: str, force: bool = False) -> bool:
+    """True when this head commit already failed MAX_ERRORS times: stop paying for it until it changes."""
+    e = state.get(key, {}).get("errors") or {}
+    return not force and e.get("sha") == sha and e.get("count", 0) >= MAX_ERRORS
+
+
+def record_error(state: dict, key: str, sha: str | None, error: str) -> int:
+    """Count failed reviews per head commit. A new commit starts the count again."""
+    entry = state.setdefault(key, {})
+    e = entry.get("errors") or {}
+    count = e.get("count", 0) + 1 if e.get("sha") == sha else 1
+    entry["errors"] = {"sha": sha, "count": count, "last": error[:300]}
+    return count
+
+
+def change_signature(diff: str) -> str | None:
+    """Hash of what the PR changes, stable across Dependabot rebases.
+
+    Keeps the file headers and the added/removed lines; drops index lines, hunk headers and
+    context, which move when the base branch moves. None when there is no diff to hash.
+    """
+    keep = [ln for ln in diff.splitlines()
+            if ln.startswith(("diff --git", "+", "-")) and not ln.startswith("index ")]
+    return hashlib.sha256("\n".join(keep).encode()).hexdigest() if keep else None
+
+
+def carry_over(prev: dict, sig: str | None, force: bool = False) -> dict | None:
+    """The earlier agent review, when the PR's change is identical to the one it reviewed."""
+    if force or not sig or prev.get("change_sig") != sig or "agent_findings" not in prev:
+        return None
+    return prev
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -327,8 +366,16 @@ def run_agent(wt: Path, model: str | None, timeout: int, transcript: Path) -> in
     return rc
 
 
+def same_review(old: str, new: str) -> bool:
+    """Equal apart from commit SHAs, which change on every rebase."""
+    def strip(t: str) -> str:
+        return re.sub(r"\b[0-9a-f]{7,40}\b", "", t.replace("\r", "")).strip()
+    return strip(old) == strip(new)
+
+
 def post_comment(repo: str, number: int, body: str) -> str:
-    """Create or update this tool's single comment on the PR. Returns 'created' or 'updated'."""
+    """Create or update this tool's single comment on the PR.
+    Returns 'created', 'updated', or 'unchanged' (same review: no edit, no notification)."""
     me = gh_json(["api", "user"])["login"]
     comments = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments"]) or []
     flat = [c for page in comments for c in (page if isinstance(page, list) else [page])]
@@ -336,6 +383,8 @@ def post_comment(repo: str, number: int, body: str) -> str:
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
         json.dump({"body": body}, fh)
     try:
+        if mine and same_review(mine[-1].get("body") or "", body):
+            return "unchanged"
         if mine:
             sh(["gh", "api", "--method", "PATCH", f"repos/{repo}/issues/comments/{mine[-1]['id']}",
                 "--input", fh.name])
@@ -399,7 +448,13 @@ def merge(repo: str, number: int, head_sha: str) -> str:
 
 # --------------------------------------------------------------------------- one PR
 
-def review_one(item: dict, args, run_dir: Path) -> dict:
+def pr_diff(repo: str, number: int) -> str:
+    """The PR's unified diff, or '' when GitHub refuses (very large diffs)."""
+    p = sh(["gh", "pr", "diff", str(number), "--repo", repo], check=False, timeout=120)
+    return p.stdout if p.returncode == 0 else ""
+
+
+def review_one(item: dict, args, run_dir: Path, prev: dict | None = None) -> dict:
     repo, number = item["repository"]["nameWithOwner"], item["number"]
     pr = gh_json(["pr", "view", str(number), "--repo", repo, "--json",
                   ("number,title,body,url,headRefOid,baseRefName,baseRefOid,files,additions,deletions,"
@@ -419,29 +474,26 @@ def review_one(item: dict, args, run_dir: Path) -> dict:
         return result
 
     stem = run_dir / f"{repo.replace('/', '__')}-{number}"
-    wt = checkout(repo, number, head_sha, pr["baseRefName"])
-    try:
-        io = wt / ".dependabot-review"
-        io.mkdir(exist_ok=True)
-        (io / "pr-body.md").write_text(pr.get("body") or "")
-        (io / "pr.json").write_text(json.dumps({
-            "repo": repo, "number": number, "title": pr["title"], "base_ref": pr["baseRefName"],
-            "base_sha": pr["baseRefOid"], "head_sha": head_sha, "mergeable": pr.get("mergeable"),
-            "bumps": bumps, "ci": ci, "files": [f["path"] for f in pr.get("files") or []],
-            "additions": pr.get("additions"), "deletions": pr.get("deletions")}, indent=2))
-        rc = run_agent(wt, args.model, args.agent_timeout, stem.with_suffix(".transcript.log"))
-        try:
-            agent = validate_findings(json.loads((io / "findings.json").read_text()))
-        except (FileNotFoundError, json.JSONDecodeError, ValueError) as e:
-            result.update(status="ERROR", error=f"agent exit {rc}; findings unusable: {e}")
+    sig = change_signature(pr_diff(repo, number))
+    result["change_sig"] = sig
+    old = carry_over(prev or {}, sig, args.force)
+    if old:
+        # Dependabot rebased onto a newer base but the change is line-for-line the same:
+        # reuse the agent's findings instead of paying for the same review again. CI is fresh.
+        agent, notes = old["agent_findings"], old.get("notes", "")
+        result.update(carried_from=old.get("reviewed_sha"), reviewed_sha=old.get("reviewed_sha"))
+        log(f"{repo}#{number}: change identical to the review at {str(old.get('reviewed_sha'))[:7]}; "
+            "reusing it (no model run)")
+    else:
+        agent, notes = review_with_agent(repo, number, pr, head_sha, bumps, ci, args, stem)
+        if agent is None:
+            result.update(status="ERROR", error=notes)
             return result
-        notes = (io / "notes.md").read_text() if (io / "notes.md").exists() else ""
-    finally:
-        if not args.keep_worktrees:
-            drop_worktree(wt)
+        result["reviewed_sha"] = head_sha
+    result.update(agent_findings=agent, notes=notes)
 
     gate = verdict(ci_findings(ci) + bump_findings(bumps) + agent)
-    body = render(pr, bumps, ci, gate, notes, head_sha)
+    body = render(pr, bumps, ci, gate, notes, head_sha, carried_from=result.get("carried_from"))
     stem.with_suffix(".md").write_text(body)
     stem.with_suffix(".json").write_text(json.dumps(gate, indent=2))
     result.update(status=gate["verdict"], blocking=len(gate["blocking"]), nits=len(gate["backlog"]),
@@ -455,6 +507,33 @@ def review_one(item: dict, args, run_dir: Path) -> dict:
     return result
 
 
+def review_with_agent(repo: str, number: int, pr: dict, head_sha: str, bumps: list[dict], ci: dict,
+                      args, stem: Path) -> tuple[list[dict] | None, str]:
+    """Run the reviewer agent on a checkout of the PR head. Returns (findings, notes), or
+    (None, error) when the agent's output is unusable."""
+    wt = checkout(repo, number, head_sha, pr["baseRefName"])
+    try:
+        io = wt / ".dependabot-review"
+        io.mkdir(exist_ok=True)
+        (io / "pr-body.md").write_text(pr.get("body") or "")
+        (io / "pr.json").write_text(json.dumps({
+            "repo": repo, "number": number, "title": pr["title"], "base_ref": pr["baseRefName"],
+            "base_sha": pr["baseRefOid"], "head_sha": head_sha, "mergeable": pr.get("mergeable"),
+            "bumps": bumps, "ci": ci, "files": [f["path"] for f in pr.get("files") or []],
+            "additions": pr.get("additions"), "deletions": pr.get("deletions")}, indent=2))
+        (io / "scratch").mkdir(exist_ok=True)
+        rc = run_agent(wt, args.model, args.agent_timeout, stem.with_suffix(".transcript.log"))
+        try:
+            agent = validate_findings(json.loads((io / "findings.json").read_text()))
+        except (FileNotFoundError, json.JSONDecodeError, ValueError) as e:
+            return None, f"agent exit {rc}; findings unusable: {e}"
+        notes = (io / "notes.md").read_text() if (io / "notes.md").exists() else ""
+    finally:
+        if not args.keep_worktrees:
+            drop_worktree(wt)
+    return agent, notes
+
+
 # --------------------------------------------------------------------------- whole run
 
 def digest(results: list[dict], posted: bool) -> str:
@@ -464,11 +543,12 @@ def digest(results: list[dict], posted: bool) -> str:
            f"{len(results)} PR(s) reviewed or checked this run. Comments posted: {'yes' if posted else 'no'}.", "",
            "| Verdict | PR | Blocking | Nits | Merge | Title |", "|---|---|---|---|---|---|"]
     for r in rows:
-        out.append(f"| {r['status']} | [{r['repo'].split('/')[-1]}#{r['number']}]({r['url']}) | "
+        status = r["status"] + (" (carried over)" if r.get("carried_from") else "")
+        out.append(f"| {status} | [{r['repo'].split('/')[-1]}#{r['number']}]({r['url']}) | "
                    f"{r.get('blocking', '')} | {r.get('nits', '')} | {r.get('merge', '')} | {r['title'][:70]} |")
     errs = [r for r in rows if r["status"] == "ERROR"]
     if errs:
-        out += ["", "Errors (retried next run):"] + [f"- {r['repo']}#{r['number']}: {r['error']}" for r in errs]
+        out += ["", f"Errors (retried next run, at most {MAX_ERRORS} times per commit):"] + [f"- {r['repo']}#{r['number']}: {r['error']}" for r in errs]
     return "\n".join(out) + "\n"
 
 
@@ -513,6 +593,7 @@ def cmd_review(args) -> int:
     results, reviewed = [], 0
     for i in todo:
         key = f"{i['repository']['nameWithOwner']}#{i['number']}"
+        head = None
         if reviewed >= args.max_prs:
             log(f"reached --max-prs {args.max_prs}; the rest wait for the next run")
             break
@@ -524,18 +605,29 @@ def cmd_review(args) -> int:
                             "--json", "headRefOid"])["headRefOid"]
             if not needs_review(state, key, head, args.force):
                 continue
+            if gave_up(state, key, head, args.force):
+                log(f"{key}: review failed {MAX_ERRORS} times at {head[:7]}; skipped until Dependabot "
+                    "pushes or you pass --force")
+                continue
             log(f"reviewing {key}: {i['title'][:70]}")
-            r = review_one(i, args, run_dir)
+            r = review_one(i, args, run_dir, state.get(key))
         except Exception as e:  # noqa: BLE001  one bad PR must not stop the daily run; it is retried next time
             detail = getattr(e, "stderr", "") or f"{type(e).__name__}: {e}"
             r = {"repo": i["repository"]["nameWithOwner"], "number": i["number"], "url": i["url"],
-                 "title": i["title"], "status": "ERROR", "error": str(detail).strip()[:300]}
+                 "title": i["title"], "status": "ERROR", "error": str(detail).strip()[:300], "sha": head}
         results.append(r)
         if r["status"] in ("NO_CRITICALS", "NEEDS_HUMAN"):
-            reviewed += 1
+            if not r.get("carried_from"):
+                reviewed += 1  # --max-prs counts model runs; carried-over reviews cost nothing
             state[key] = {"sha": r["sha"], "status": r["status"], "merge": r.get("merge"),
                           "at": dt.datetime.now().isoformat(timespec="seconds"),
-                          "report": r.get("report")}
+                          "report": r.get("report"), "change_sig": r.get("change_sig"),
+                          "reviewed_sha": r.get("reviewed_sha"),
+                          "agent_findings": r.get("agent_findings", []), "notes": r.get("notes", "")}
+            save_state(state_path, state)
+        elif r["status"] == "ERROR":
+            n = record_error(state, key, r.get("sha"), r.get("error", ""))
+            r["error"] = f"{r.get('error', '')} (failure {n}/{MAX_ERRORS} at this commit)"
             save_state(state_path, state)
         log(f"{key}: {r['status']}" + (f" ({r.get('error')})" if r["status"] == "ERROR" else ""))
 

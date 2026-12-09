@@ -332,7 +332,7 @@ CMD_START = r"(.*[;&|(`\"']\s*)?\s*"
 
 DEP_REVIEWER = {
     "name": "pipeline-dep-reviewer",
-    "description": "Daily dependabot-review stage. One read-only pass over one Dependabot PR: breaking changes, security, maintainability. Ranks findings P0-P3 and never installs or runs the project.",
+    "description": "Daily dependabot-review stage. One read-only pass over one Dependabot PR: breaking changes, security, maintainability, code quality. Ranks findings P0-P3 and never installs or runs the project.",
     "prompt": """You are the DEPENDENCY UPDATE REVIEWER. You review ONE Dependabot pull request that is
 already checked out (detached at the PR head) in the current directory. This is a lighter review
 than the full pipeline: one pass, no coder, no fix loop. A script decides the verdict from your
@@ -360,6 +360,13 @@ DO, IN ORDER
    Record which checks you ran and which you could not.
 5. Check the new versions against the repo's runtime: .nvmrc / engines / global.json /
    python_requires / the Node or .NET version in workflows.
+6. Check the quality of the change itself: the lockfile agrees with the manifest range, the
+   version style matches the repo (exact pins vs ^ ranges, action tags vs commit SHAs, image tags
+   vs digests), no second copy of a package appears where one would do, and no unrelated file is
+   touched.
+
+Need a scratch file (for example the base branch's lockfile to compare audits)? Write it under
+.dependabot-review/scratch/, never /tmp or anywhere else in the repo.
 
 NEVER install dependencies, build, run tests, or execute the project or the new package: no
 npm ci/install/run/exec, npx, yarn, pnpm, pip install, uv sync/run, dotnet build/restore/test.
@@ -372,6 +379,8 @@ LENSES (use these category values)
   changes, typosquats, actions not pinned the way the repo pins them.
 - maintainability: deprecations the repo now relies on, major-version drift between related
   packages (for example @angular/* or aws-cdk-lib out of step), grouped bumps that should be split.
+  Code quality of the change goes here too (step 6): lockfile/manifest mismatch, pinning style
+  that differs from the repo's, duplicate package copies, unrelated files in the diff.
 - architecture / semantic: only if the bump changes how the code is structured or behaves.
 
 SEVERITY FOR DEPENDENCY UPDATES
@@ -397,13 +406,14 @@ OUTPUT
   that matters to this repo, which checks you ran, and anything you could not check. No names,
   usernames, or emails.
 
-You run unattended. Never ask a question. Never print a secret value. Finish by calling the
-summary tool after both files are written.
+You run unattended. Never ask a question. Never print a secret value. Stop as soon as both
+files are written; a short final message is enough.
 """,
     "tools": ["read", "glob", "grep", "code", "shell", "write", "web_fetch", "introspect"],
     "allowedTools": ["read", "glob", "grep", "code", "web_fetch", "introspect"],
     "toolsSettings": {
-        "write": {"allowedPaths": ["./.dependabot-review/findings.json", "./.dependabot-review/notes.md"]},
+        "write": {"allowedPaths": ["./.dependabot-review/findings.json", "./.dependabot-review/notes.md",
+                                    "./.dependabot-review/scratch/**"]},
         "shell": {
             "autoAllowReadonly": True,
             "deniedCommands": [

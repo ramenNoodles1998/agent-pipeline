@@ -168,3 +168,79 @@ def test_agent_writes_only_its_two_files():
     assert AGENT["toolsSettings"]["write"]["allowedPaths"] == [
         "./.dependabot-review/findings.json", "./.dependabot-review/notes.md"]
     assert "shell" not in AGENT["allowedTools"] and "write" not in AGENT["allowedTools"]
+
+
+# --------------------------------------------------------------------------- auto-merge
+
+def _merge_case(**over):
+    c = {"repo": "o/r", "allowed": {"o/r"}, "pr": {"isDraft": False, "mergeable": "MERGEABLE"},
+         "bumps": dr.parse_bumps("Bump x from 1.2.3 to 1.3.0", ""),
+         "ci": dr.ci_summary([{"name": "a", "bucket": "pass"}]), "gate": dr.verdict([finding("P3")])}
+    c.update(over)
+    return dr.merge_blockers(c["repo"], c["allowed"], c["pr"], c["bumps"], c["ci"], c["gate"])
+
+
+def test_safe_pr_may_merge():
+    assert _merge_case() == []
+
+
+@pytest.mark.parametrize("over,reason", [
+    ({"allowed": set()}, "repo not in"),
+    ({"gate": dr.verdict([finding("P1")])}, "P0/P1"),
+    ({"bumps": dr.parse_bumps("Bump x from 1.0.0 to 2.0.0", "")}, "major"),
+    ({"bumps": []}, "could not read"),
+    ({"ci": dr.ci_summary([])}, "CI is none"),
+    ({"ci": dr.ci_summary([{"name": "a", "bucket": "fail"}])}, "CI is fail"),
+    ({"pr": {"isDraft": True, "mergeable": "MERGEABLE"}}, "draft"),
+    ({"pr": {"isDraft": False, "mergeable": "CONFLICTING"}}, "CONFLICTING"),
+])
+def test_unsafe_pr_is_not_merged(over, reason):
+    why = _merge_case(**over)
+    assert why and any(reason in w for w in why), why
+
+
+def test_merge_pins_reviewed_commit_and_falls_back(monkeypatch):
+    calls = []
+
+    class P:
+        def __init__(self, rc, err=""):
+            self.returncode, self.stderr, self.stdout = rc, err, ""
+
+    answers = [P(1, "GraphQL: Pull request Auto merge is not allowed for this repository"), P(0)]
+    monkeypatch.setattr(dr, "sh", lambda cmd, **kw: (calls.append(cmd), answers.pop(0))[1])
+    assert dr.merge("o/r", 5, "abc123") == "merged"
+    assert all("--match-head-commit" in c and "abc123" in c and "--squash" in c for c in calls)
+    assert "--auto" in calls[0] and "--auto" not in calls[1]
+    assert not any("--admin" in c or "review" in c for c in calls)
+
+
+def test_crew_install_passes_merge_repos(capsys):
+    assert dr.main(["crew-install", "--print-only", "--auto-merge-repo", "servicedown"]) == 0
+    assert "--auto-merge-repo servicedown" in capsys.readouterr().out
+
+
+def test_quoted_release_notes_do_not_add_bumps():
+    body = GROUP_BODY + "<details><summary>Commits</summary><ul><li>Bump lodash from 4.17.21 to 5.0.0</li>" \
+        "<li>Bumps [qs](x) from 6.15.0 to 6.14.0.</li></ul></details>\n"
+    assert [b["name"] for b in dr.parse_bumps("Bump the group", body)] == ["postcss", "eslint", "vitest"]
+    single = "Bumps [jsdom](x) from 30.1.3 to 31.0.1.\n<details>Bump tough-cookie from 4 to 5</details>"
+    assert [b["name"] for b in dr.parse_bumps("Bump jsdom", single)] == ["jsdom"]
+
+
+def test_nuget_updated_sentence():
+    body = "Updated [Amazon.CDK.Lib](https://github.com/aws/aws-cdk) from 2.275.0 to 2.278.0.\n\n<details>"
+    assert dr.parse_bumps("Bump the aws-cdk group with 1 update", body) == [
+        {"name": "Amazon.CDK.Lib", "from": "2.275.0", "to": "2.278.0", "type": "minor"}]
+
+
+def test_nuget_group_reads_every_update_line():
+    body = ("Updated [A.Lib](x) from 1.0.0 to 1.1.0.\n<details><li>Bump Z from 1 to 9</li></details>\n\n"
+            "Updated [B.Lib](x) from 2.0.0 to 3.0.0.\n<details>> Bumps C from 1 to 2</details>\n")
+    assert [(b["name"], b["type"]) for b in dr.parse_bumps("t", body)] == [("A.Lib", "minor"), ("B.Lib", "major")]
+
+
+def test_count_mismatch_blocks_merge():
+    why = _merge_case(pr={"isDraft": False, "mergeable": "MERGEABLE", "title": "Bump the g group with 9 updates"})
+    assert any("title says 9" in w for w in why)
+    ok = _merge_case(pr={"isDraft": False, "mergeable": "MERGEABLE", "title": "Bump the g group with 1 update"})
+    assert ok == []

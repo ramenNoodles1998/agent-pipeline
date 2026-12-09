@@ -122,15 +122,26 @@ gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → 
   running, and PRs whose review failed, are retried on the next run.
 - **Output:** reports and a `DIGEST-*.md` go to `~/.agent-runs/dependabot/<date>/`, and the
   digest is also printed. With `--post`, each PR gets one comment that later runs edit in place.
-  The comment strips @mentions and emails from model text. The tool never approves, merges, or
-  closes a PR.
+  The comment strips @mentions and emails from model text. The tool never approves or closes a PR.
+- **Auto-merge, opt-in per repo:** `--auto-merge-repo NAME` (repeatable) squash-merges a PR in that
+  repo only when all of these hold:
+  - the verdict is No criticals
+  - every bump is a patch or minor (majors, downgrades, and unreadable bumps wait for you)
+  - the bump count matches the PR title
+  - CI passed with at least one check
+  - the PR is not a draft and has no conflicts
+
+  It runs `gh pr merge --squash --auto --match-head-commit <reviewed SHA>`. Branch protection
+  still applies, so a required review keeps the PR waiting for a person, and a commit pushed after
+  the review cannot be merged. The digest's Merge column says what happened and why.
 
 ```bash
 dependabot-review --list                 # open Dependabot PRs and their last verdict; runs nothing
 dependabot-review                        # review new PRs; reports only
 dependabot-review --post                 # also post or update the PR comment
+dependabot-review --post --auto-merge-repo servicedown   # also merge safe PRs in servicedown
 dependabot-review --repo servicedown --max-prs 3 --model claude-sonnet-5.5
-dependabot-review crew-install --post    # schedule it in Kiro Crew, weekdays 07:00 America/Boise
+dependabot-review crew-install --post [--auto-merge-repo R]  # schedule it in Kiro Crew, weekdays 07:00 America/Boise
 ```
 
 Install: `ln -s ~/work/agent-pipeline/bin/dependabot-review ~/.local/bin/` and

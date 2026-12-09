@@ -17,7 +17,14 @@ Usage:
   dependabot-review --repo servicedown   only this repo (repeatable)
   dependabot-review --max-prs 5 --budget-minutes 50 --model claude-sonnet-5.5
   dependabot-review --force              review again even if this head commit was reviewed
-  dependabot-review crew-install [--post] [--cron "0 7 * * 1-5"]   schedule it daily in Kiro Crew
+  dependabot-review --post --auto-merge-repo servicedown   also merge safe PRs in that repo (repeatable)
+  dependabot-review crew-install [--post] [--auto-merge-repo R] [--cron "0 7 * * 1-5"]   schedule it in Kiro Crew
+
+Auto-merge (only for repos named with --auto-merge-repo) squash-merges a PR when ALL hold: the
+verdict is no criticals, every bump is a patch or minor, CI passed with at least one check, the PR
+is not a draft and has no conflicts. It uses `gh pr merge --auto --match-head-commit <reviewed sha>`,
+so GitHub still enforces branch protection (a required review keeps it waiting for a human), and a
+commit pushed after the review cannot be merged by this run. It never approves.
 
 Environment: DEPENDABOT_REVIEW_HOME (default ~/.agent-runs/dependabot) holds state and reports;
 DEPENDABOT_REVIEW_CACHE (default ~/.cache/dependabot-review) holds clones and worktrees.
@@ -101,24 +108,30 @@ def update_type(old: str, new: str) -> str:
 
 _TABLE_ROW = re.compile(r"^\|\s*\[?([^\]|]+?)\]?(?:\([^)]*\))?\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|", re.M)
 _V = r"([\w.\-+]*\w)"  # a version, without a trailing period
-_BUMPS_SENTENCE = re.compile(r"[Bb]umps? \[?([^\]\s]+)\]?(?:\([^)]*\))? from " + _V + " to " + _V)
+_BUMPS_SENTENCE = re.compile(r"^(?:[Bb]umps?|Updated) \[?([^\]\s]+)\]?(?:\([^)]*\))? from " + _V + " to " + _V, re.M)
 _UPDATES_LINE = re.compile(r"^Updates `([^`]+)` from " + _V + " to " + _V, re.M)
 _TITLE = re.compile(r"[Bb]ump (\S+) from " + _V + " to " + _V)
 
 
 def parse_bumps(title: str, body: str) -> list[dict]:
-    """Packages a Dependabot PR bumps, from its body table/sentences, else its title."""
+    """Packages a Dependabot PR bumps.
+
+    Sources in order, first one that finds anything wins: the group table (before the first
+    <details>), the "Updates `x`" lines, the "Bumps/Updated x from" lines, the title. The line
+    patterns are anchored at the line start: quoted release notes and commit lists also say
+    "Bump x from" for other packages, but as list items or quotes, never at the start of a line.
+    """
+    body = body or ""
+    intro = body.split("<details>", 1)[0]
     found: dict[str, tuple[str, str]] = {}
-    for rx in (_TABLE_ROW, _UPDATES_LINE, _BUMPS_SENTENCE):
-        for name, old, new in rx.findall(body or ""):
+    for rx, text in ((_TABLE_ROW, intro), (_UPDATES_LINE, body), (_BUMPS_SENTENCE, body), (_TITLE, title or "")):
+        for name, old, new in rx.findall(text):
             name = name.strip()
             if name.lower() in ("package", "---") or set(name) <= {"-", " "}:
                 continue
             found.setdefault(name, (old, new))
-    if not found:
-        m = _TITLE.search(title or "")
-        if m:
-            found[m.group(1)] = (m.group(2), m.group(3))
+        if found:
+            break
     return [{"name": n, "from": o, "to": t, "type": update_type(o, t)} for n, (o, t) in found.items()]
 
 
@@ -333,6 +346,57 @@ def post_comment(repo: str, number: int, body: str) -> str:
         os.unlink(fh.name)
 
 
+# --------------------------------------------------------------------------- auto-merge
+
+SAFE_JUMPS = {"patch", "minor"}
+
+
+_COUNT = re.compile(r"with (\d+) updates?\b")
+
+
+def merge_blockers(repo: str, allowed: set[str], pr: dict, bumps: list[dict], ci: dict, gate: dict) -> list[str]:
+    """Reasons this PR must not be auto-merged. Empty list means it may be."""
+    why = []
+    m = _COUNT.search(pr.get("title") or "")
+    if m and int(m.group(1)) != len(bumps):
+        why.append(f"title says {m.group(1)} updates but {len(bumps)} were read")
+    if repo not in allowed:
+        why.append("repo not in --auto-merge-repo")
+    if gate["verdict"] != "NO_CRITICALS":
+        why.append("review found P0/P1")
+    if not bumps:
+        why.append("could not read the bumped versions")
+    big = sorted({b["type"] for b in bumps} - SAFE_JUMPS)
+    if big:
+        why.append(f"has {'/'.join(big)} bumps")
+    if ci["state"] != "pass":
+        why.append(f"CI is {ci['state']}")
+    if pr.get("isDraft"):
+        why.append("draft")
+    if pr.get("mergeable") != "MERGEABLE":
+        why.append(f"mergeable is {pr.get('mergeable')}")
+    return why
+
+
+def merge(repo: str, number: int, head_sha: str) -> str:
+    """Queue a squash merge for the reviewed commit. Returns a short status line."""
+    p = sh(["gh", "pr", "merge", str(number), "--repo", repo, "--squash", "--auto",
+            "--match-head-commit", head_sha], check=False)
+    if p.returncode == 0:
+        return "merge queued (GitHub merges when branch protection is satisfied)"
+    err = (p.stderr or p.stdout).strip()
+    low = err.lower()
+    if any(k in low for k in ("auto merge is not allowed", "enablepullrequestautomerge", "clean status")):
+        # Auto-merge is off for the repo, or the PR can merge right now: merge directly,
+        # still pinned to the reviewed commit.
+        p = sh(["gh", "pr", "merge", str(number), "--repo", repo, "--squash",
+                "--match-head-commit", head_sha], check=False)
+        if p.returncode == 0:
+            return "merged"
+        err = (p.stderr or p.stdout).strip()
+    return f"merge failed: {err[:200]}"
+
+
 # --------------------------------------------------------------------------- one PR
 
 def review_one(item: dict, args, run_dir: Path) -> dict:
@@ -384,6 +448,10 @@ def review_one(item: dict, args, run_dir: Path) -> dict:
                   report=str(stem.with_suffix(".md")))
     if args.post:
         result["comment"] = post_comment(repo, number, body)
+    if args.auto_merge_repo:
+        allowed = {r if "/" in r else f"{args.org}/{r}" for r in args.auto_merge_repo}
+        why = merge_blockers(repo, allowed, pr, bumps, ci, gate)
+        result["merge"] = merge(repo, number, head_sha) if not why else "not merged: " + "; ".join(why)
     return result
 
 
@@ -394,10 +462,10 @@ def digest(results: list[dict], posted: bool) -> str:
     rows = sorted(results, key=lambda r: (order.get(r["status"], 9), r["repo"], r["number"]))
     out = [f"# Dependabot review {dt.date.today()}", "",
            f"{len(results)} PR(s) reviewed or checked this run. Comments posted: {'yes' if posted else 'no'}.", "",
-           "| Verdict | PR | Blocking | Nits | Title |", "|---|---|---|---|---|"]
+           "| Verdict | PR | Blocking | Nits | Merge | Title |", "|---|---|---|---|---|---|"]
     for r in rows:
         out.append(f"| {r['status']} | [{r['repo'].split('/')[-1]}#{r['number']}]({r['url']}) | "
-                   f"{r.get('blocking', '')} | {r.get('nits', '')} | {r['title'][:70]} |")
+                   f"{r.get('blocking', '')} | {r.get('nits', '')} | {r.get('merge', '')} | {r['title'][:70]} |")
     errs = [r for r in rows if r["status"] == "ERROR"]
     if errs:
         out += ["", "Errors (retried next run):"] + [f"- {r['repo']}#{r['number']}: {r['error']}" for r in errs]
@@ -465,7 +533,8 @@ def cmd_review(args) -> int:
         results.append(r)
         if r["status"] in ("NO_CRITICALS", "NEEDS_HUMAN"):
             reviewed += 1
-            state[key] = {"sha": r["sha"], "status": r["status"], "at": dt.datetime.now().isoformat(timespec="seconds"),
+            state[key] = {"sha": r["sha"], "status": r["status"], "merge": r.get("merge"),
+                          "at": dt.datetime.now().isoformat(timespec="seconds"),
                           "report": r.get("report")}
             save_state(state_path, state)
         log(f"{key}: {r['status']}" + (f" ({r.get('error')})" if r["status"] == "ERROR" else ""))
@@ -478,7 +547,8 @@ def cmd_review(args) -> int:
 
 def cmd_crew_install(args) -> int:
     exe = PIPELINE_HOME / "bin" / "dependabot-review"
-    command = shlex.join([str(exe), *(["--post"] if args.post else []), "--max-prs", str(args.max_prs),
+    merge_flags = [x for r in args.auto_merge_repo for x in ("--auto-merge-repo", r)]
+    command = shlex.join([str(exe), *(["--post"] if args.post else []), *merge_flags, "--max-prs", str(args.max_prs),
                           "--budget-minutes", "50"])
     crew = shutil.which("kirocrew")
     cmd = ([crew] if crew else ["kiro-cli", "crew"]) + [
@@ -504,6 +574,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--cron", default="0 7 * * 1-5", help="cron expression (default weekdays 07:00)")
         p.add_argument("--timezone", default="America/Boise")
         p.add_argument("--post", action="store_true", help="the job posts PR comments")
+        p.add_argument("--auto-merge-repo", action="append", default=[], help="repo the job may auto-merge in")
         p.add_argument("--max-prs", type=int, default=10)
         p.add_argument("--print-only", action="store_true", help="show the kirocrew command, run nothing")
         return cmd_crew_install(p.parse_args(argv[1:]))
@@ -511,6 +582,8 @@ def main(argv: list[str]) -> int:
     p.add_argument("--org", default=ORG)
     p.add_argument("--repo", action="append", default=[], help="limit to a repo name (repeatable)")
     p.add_argument("--post", action="store_true", help="post or update one comment per PR")
+    p.add_argument("--auto-merge-repo", action="append", default=[], metavar="REPO",
+                   help="squash-merge safe PRs (no criticals, patch/minor, CI green) in this repo; repeatable")
     p.add_argument("--list", action="store_true", help="list PRs and last verdicts; run nothing")
     p.add_argument("--force", action="store_true", help="review even if this head commit was reviewed")
     p.add_argument("--max-prs", type=int, default=10, help="most PRs to review per run (default 10)")

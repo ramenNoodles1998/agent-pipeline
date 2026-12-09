@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# dependabot-review: daily, read-only review of open Dependabot PRs in Boise-State-Development.
+# See scripts/dependabot_review.py --help. Symlink into ~/.local/bin like agent-run.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec python3 "$here/scripts/dependabot_review.py" "$@"

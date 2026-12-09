@@ -94,6 +94,55 @@ agent-pipeline, then Run workflow and type a task. It runs on the self-hosted ru
 as the `kiro-runner` user, which has its own Kiro login (Builder ID). See `.github/RUNNER.md` in
 macro-tracker. The free Builder ID tier throttles long runs.
 
+## Daily Dependabot review: `dependabot-review`
+
+A lighter review for the open Dependabot PRs across Boise-State-Development. It uses the same
+P0-P3 ranking and `gate.py`, but runs one read-only agent per PR, one pass, with no coder and no
+fix loop.
+
+```
+gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → pipeline-dep-reviewer → gate.py
+                                                                                     ├ no P0/P1 → "No criticals", nits listed
+                                                                                     └ P0/P1    → "Needs a human"
+```
+
+- **Facts first, no model:** the bumped packages and their jump (major, minor, patch, downgrade)
+  come from the PR body. A failing CI check is a P0 and a downgrade is a P1, both added by the
+  script itself.
+- **The agent (`pipeline-dep-reviewer`)** reads the manifest and lockfile diff, the upstream
+  release notes, and how the repo uses each package. It checks advisories with
+  `npm audit --package-lock-only` or the OSV API and compares engine requirements with the repo's
+  Node or .NET version. It never installs, builds, or runs the project or the new package, because
+  CI already did, and its deny list blocks npm/npx/yarn/pnpm/pip/uv/dotnet builds, AWS, and every
+  PR write. It writes only `findings.json` and `notes.md`.
+- **Verdict:** no P0/P1 (after the gate downgrades blockers that have no evidence) means
+  **No criticals**. P2/P3 are listed as nits and never block.
+- **Once per commit:** `~/.agent-runs/dependabot/state.json` records the head SHA each PR was
+  reviewed at, so a PR is reviewed again only after Dependabot pushes. PRs whose CI is still
+  running, and PRs whose review failed, are retried on the next run.
+- **Output:** reports and a `DIGEST-*.md` go to `~/.agent-runs/dependabot/<date>/`, and the
+  digest is also printed. With `--post`, each PR gets one comment that later runs edit in place.
+  The comment strips @mentions and emails from model text. The tool never approves, merges, or
+  closes a PR.
+
+```bash
+dependabot-review --list                 # open Dependabot PRs and their last verdict; runs nothing
+dependabot-review                        # review new PRs; reports only
+dependabot-review --post                 # also post or update the PR comment
+dependabot-review --repo servicedown --max-prs 3 --model claude-sonnet-5.5
+dependabot-review crew-install --post    # schedule it in Kiro Crew, weekdays 07:00 America/Boise
+```
+
+Install: `ln -s ~/work/agent-pipeline/bin/dependabot-review ~/.local/bin/` and
+`ln -s ~/work/agent-pipeline/.kiro/agents/pipeline-dep-reviewer.json ~/.kiro/agents/`.
+
+**Scheduling with Kiro Crew.** `crew-install` registers a zero-token `--command` cron job with
+`--managed-by agent-pipeline:dependabot-review`, so running it again replaces the job. Crew caps a
+command job at 3600 s, so the job passes `--budget-minutes 50`, and PRs that do not fit wait for
+the next day. Crew runs command jobs in its sandbox. If `kiro-cli` or `gh` cannot reach their
+logins there, use a user cron or systemd timer instead, for example
+`0 7 * * 1-5  ~/.local/bin/dependabot-review --post >> ~/.agent-runs/dependabot/cron.log 2>&1`.
+
 ## Files
 
 | Path | What |

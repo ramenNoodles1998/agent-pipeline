@@ -420,3 +420,20 @@ def test_max_prs_counts_carried_over_reviews(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(dr, "review_one", fake_review)
     assert dr.main(["--max-prs", "2"]) == 0
     assert seen == [1, 2]
+
+
+def test_pr_behind_base_is_not_merged():
+    why = _merge_case(pr={"isDraft": False, "mergeable": "MERGEABLE", "behind_by": 2, "baseRefName": "main"})
+    assert why == ["2 commits behind main; CI did not test it on the current base"]
+    assert _merge_case(pr={"isDraft": False, "mergeable": "MERGEABLE", "behind_by": 0}) == []
+    unknown = _merge_case(pr={"isDraft": False, "mergeable": "MERGEABLE", "behind_by": None})
+    assert unknown == ["could not tell if it is up to date"]
+
+
+@pytest.mark.parametrize("state,label", [("MERGED", "merged"), ("OPEN", "merge queued")])
+def test_merge_reports_what_really_happened(monkeypatch, state, label):
+    class P:
+        returncode, stderr, stdout = 0, "", ""
+    monkeypatch.setattr(dr, "sh", lambda cmd, **kw: P())
+    monkeypatch.setattr(dr, "gh_json", lambda a: {"state": state})
+    assert dr.merge("o/r", 5, "abc").startswith(label)

@@ -432,6 +432,10 @@ def merge_blockers(repo: str, allowed: set[str], pr: dict, bumps: list[dict], ci
         why.append("draft")
     if pr.get("mergeable") != "MERGEABLE":
         why.append(f"mergeable is {pr.get('mergeable')}")
+    if "behind_by" in pr and pr["behind_by"] != 0:
+        # CI must have passed on top of the current base, not on an older one.
+        why.append(f"{pr['behind_by']} commits behind {pr.get('baseRefName', 'base')}; CI did not test it "
+                   "on the current base" if pr["behind_by"] else "could not tell if it is up to date")
     return why
 
 
@@ -466,7 +470,8 @@ def merge(repo: str, number: int, head_sha: str) -> str:
     p = sh(["gh", "pr", "merge", str(number), "--repo", repo, "--squash", "--auto",
             "--match-head-commit", head_sha], check=False)
     if p.returncode == 0:
-        return "merge queued (GitHub merges when branch protection is satisfied)"
+        st = gh_json(["pr", "view", str(number), "--repo", repo, "--json", "state"]).get("state")
+        return "merged" if st == "MERGED" else "merge queued (GitHub merges when branch protection is satisfied)"
     err = (p.stderr or p.stdout).strip()
     low = err.lower()
     if any(k in low for k in ("auto merge is not allowed", "enablepullrequestautomerge", "clean status")):
@@ -481,6 +486,22 @@ def merge(repo: str, number: int, head_sha: str) -> str:
 
 
 # --------------------------------------------------------------------------- one PR
+
+def behind_base(repo: str, base_ref: str, head_sha: str) -> int | None:
+    """Commits on the base branch that the PR head does not have. None when GitHub can't say."""
+    p = sh(["gh", "api", f"repos/{repo}/compare/{base_ref}...{head_sha}", "--jq", ".behind_by"],
+           check=False, timeout=60)
+    try:
+        return int(p.stdout.strip())
+    except ValueError:
+        return None
+
+
+def ask_rebase(repo: str, number: int) -> str:
+    """Ask Dependabot to rebase, so CI runs again on top of the current base branch."""
+    p = sh(["gh", "pr", "comment", str(number), "--repo", repo, "--body", "@dependabot rebase"], check=False)
+    return "asked Dependabot to rebase" if p.returncode == 0 else "rebase request failed"
+
 
 def pr_diff(repo: str, number: int) -> str:
     """The PR's unified diff, or '' when GitHub refuses (very large diffs)."""
@@ -515,6 +536,8 @@ def review_one(item: dict, args, run_dir: Path, prev: dict | None = None) -> dic
     except json.JSONDecodeError:
         ci = ci_summary([])
     bumps = parse_bumps(pr["title"], pr.get("body") or "")
+    if args.approve_repo or args.auto_merge_repo:
+        pr["behind_by"] = behind_base(repo, pr["baseRefName"], head_sha)
     result = {"repo": repo, "number": number, "url": pr["url"], "title": pr["title"], "sha": head_sha,
               "ci": ci["state"], "bumps": bumps}
     if ci["state"] == "pending":
@@ -554,7 +577,12 @@ def review_one(item: dict, args, run_dir: Path, prev: dict | None = None) -> dic
         result["approve"] = approve(repo, number, head_sha) if not why else "not approved: " + "; ".join(why)
     if args.auto_merge_repo:
         why = merge_blockers(repo, full_names(args.org, args.auto_merge_repo), pr, bumps, ci, gate)
-        result["merge"] = merge(repo, number, head_sha) if not why else "not merged: " + "; ".join(why)
+        if not why:
+            result["merge"] = merge(repo, number, head_sha)
+        else:
+            result["merge"] = "not merged: " + "; ".join(why)
+            if all("commits behind" in w for w in why):
+                result["merge"] += "; " + ask_rebase(repo, number)
     return result
 
 

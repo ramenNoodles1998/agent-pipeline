@@ -378,6 +378,10 @@ def _args(**kw):
     ({"status": "NO_CRITICALS", "approve": "approved", "merge": "merged"},
      _args(approve_repo=["r"], auto_merge_repo=["r"]), False),
     ({"status": "NO_CRITICALS"}, _args(), False),
+    ({"status": "NO_CRITICALS", "approve": "not approved: has major bumps"}, _args(approve_repo=["r"]), False),
+    ({"status": "NO_CRITICALS", "approve": "not approved: mergeable is UNKNOWN"}, _args(approve_repo=["r"]), True),
+    ({"status": "NO_CRITICALS", "approve": "not approved: has downgrade bumps",
+      "merge": "not merged: has downgrade bumps"}, _args(approve_repo=["r"], auto_merge_repo=["r"]), False),
 ])
 def test_action_pending(entry, args, pending):
     assert dr.action_pending(entry, "o/r", args) is pending

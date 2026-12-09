@@ -570,9 +570,18 @@ def action_pending(entry: dict, repo: str, args) -> bool:
         return False
     want_approve = repo in full_names(args.org, args.approve_repo)
     want_merge = repo in full_names(args.org, args.auto_merge_repo)
-    approved = str(entry.get("approve") or "").startswith(("approved", "already approved"))
-    merged = str(entry.get("merge") or "").startswith(("merged", "merge queued"))
+    def settled(outcome, done: tuple[str, ...]) -> bool:
+        # Done, or refused for a reason that cannot change at this commit (major bump, ...).
+        text = str(outcome or "")
+        return text.startswith(done) or any(r in text for r in PERMANENT_REFUSALS)
+    approved = settled(entry.get("approve"), ("approved", "already approved"))
+    merged = settled(entry.get("merge"), ("merged", "merge queued"))
     return (want_approve and not approved) or (want_merge and not merged)
+
+
+# Blockers fixed for a given head commit. Anything else (CI, mergeable, a failed API call) may
+# clear on its own, so the next run tries again.
+PERMANENT_REFUSALS = ("bumps", "updates but", "could not read", "review found P0/P1")
 
 
 def review_with_agent(repo: str, number: int, pr: dict, head_sha: str, bumps: list[dict], ci: dict,

@@ -239,7 +239,17 @@ slug="$(tr '[:upper:]' '[:lower:]' <<<"$TITLE" | tr -cs 'a-z0-9' '-' | sed 's/^-
 [ "${#slug}" -gt 40 ] && slug="$(cut -c1-41 <<<"$slug" | sed 's/-[^-]*$//')"
 slug="${slug:-task}"
 if [ -n "$ISSUE" ]; then BRANCH="${ISSUE}-${slug}"; else BRANCH="agent/${slug}-${SUFFIX#r}"; fi
-git show-ref -q --verify "refs/heads/$BRANCH" && BRANCH="${BRANCH}-${SUFFIX#r}"
+# Every run starts a branch nobody has used: not a local branch, not one on origin (a name
+# taken there would make --pr push onto someone else's branch or PR).
+remote_heads="$(git ls-remote --heads origin 2>/dev/null | sed 's|.*refs/heads/||' || true)"
+branch_taken() {
+  git show-ref -q --verify "refs/heads/$1" || git show-ref -q --verify "refs/remotes/origin/$1" \
+    || grep -qxF -- "$1" <<<"$remote_heads"
+}
+if branch_taken "$BRANCH"; then
+  base_name="$BRANCH"; BRANCH="${base_name}-${SUFFIX#r}"; n=2
+  while branch_taken "$BRANCH"; do BRANCH="${base_name}-${SUFFIX#r}-$n"; n=$((n + 1)); done
+fi
 LOG="$RUNS_DIR/$(basename "$(pwd)")-$SUFFIX.log"
 
 if [ "$MODE" = team ]; then
@@ -270,7 +280,9 @@ or edit AGENTS.md or any other agent-memory or steering file (CLAUDE.md, .kiro/,
 the researcher puts durable lessons under 'Learned' in research-${SUFFIX}.md instead."; fi
 PROMPT="Task: ${TASK}
 
-Use --max-rounds ${ROUNDS}. Review against commit ${start} (where this run branched); you are already on the run branch.
+Use --max-rounds ${ROUNDS}. Review against commit ${start} (where this run branched).
+agent-run created the new branch ${BRANCH} for this run and you are on it. Do all work there:
+no stage creates, switches, or checks out another branch.
 Name every pipeline file with the suffix -${SUFFIX}: research-${SUFFIX}.md,
 coder-${SUFFIX}-N.md, findings/*-${SUFFIX}-N.json, gate-${SUFFIX}-N.json,
 history-${SUFFIX}.json, SUMMARY-${SUFFIX}.md. Never delete or overwrite earlier runs' files.
@@ -313,6 +325,10 @@ else:
 PY
 )
 [ "$gate" = "-" ] && gate=""
+now="$(git branch --show-current)"
+if [ "$now" != "$BRANCH" ]; then
+  die "the run left its branch: it is on '${now:-detached HEAD}', not $BRANCH. Nothing was pushed; check both branches."
+fi
 summary=".agent-pipeline/SUMMARY-$SUFFIX.md"
 
 echo

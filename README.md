@@ -1,8 +1,11 @@
 # Kiro agent pipeline
 
-Six Kiro agents turn a one-paragraph task into a reviewed change. A small script, not a
-model, decides when the work is done. You can run it from GitHub Actions or locally with
-`agent-run`.
+Kiro agents turn a one-paragraph task into a reviewed change. A small script, not a
+model, decides when the work is done. You can run it locally with `agent-run` or from GitHub
+Actions. `dependabot-review` reuses the same ranking and gate to review Dependabot PRs.
+
+It was built for the Boise State Web Team: team-mode checks and PR conventions key on the
+`Boise-State-Development` GitHub org. Elsewhere, `agent-run` treats every repo as your own.
 
 ## How a run works
 
@@ -38,8 +41,9 @@ Every finding gets a rank:
   - the blocker count stops falling, or
   - the round limit (default 3) is reached.
 
-Everything a run produces is committed under `.agent-pipeline/`: the plan, findings, gate
-decisions, and `SUMMARY-<run>.md`.
+Everything a run produces goes in `.agent-pipeline/`: the plan, findings, gate decisions, and
+`SUMMARY-<run>.md`. In your own repos it is committed on the run branch; in team repos it stays
+out of git (see below).
 
 ## Team repos vs your own repos
 
@@ -63,18 +67,38 @@ PRs follow the Web Team conventions in `delivery-playbook` (`open-pr` skill):
 
 ## Run it locally: `agent-run`
 
+Needs `git`, `kiro-cli` (logged in), `python3`, `jq`, and `curl`; `gh` (logged in) for `--pr`.
+The security and ux-qa stages use gitleaks, semgrep, and Playwright when the machine has them.
+
+Install once:
+
+```bash
+git clone https://github.com/ramenNoodles1998/agent-pipeline ~/work/agent-pipeline
+ln -s ~/work/agent-pipeline/bin/agent-run ~/.local/bin/
+mkdir -p ~/.kiro/agents && ln -s ~/work/agent-pipeline/.kiro/agents/pipeline-*.json ~/.kiro/agents/
+```
+
+Then, in any repo:
+
 ```bash
 cd ~/work/some-repo
-agent-run install                       # once per repo: copies agents, gate.py, schema; then commit them
+agent-run install                       # your own repos only, once: copies agents, gate.py, schema; then commit them
 agent-run "On the Add page, add a Reset today button that zeroes today after a confirmation."
 agent-run -f task.md                    # longer tasks from a file
 agent-run --pr "..."                    # also push and open a PR (a draft unless the gate said PASS)
+agent-run --pr --reviewer alice "..."   # ...and request a reviewer
 agent-run --pr --merge "..."            # also merge it when the gate says PASS and CI is green
 agent-run --rounds 2 --base main "..."  # fewer rounds, a different base branch
+agent-run --repo ~/work/other "..."     # run in another repo
+agent-run --refine-only "..."           # show the improved task, run nothing
+agent-run --yes "..."                   # accept the improved task without asking
+agent-run --no-refine "..."             # use the task exactly as written
 agent-run status                        # is a run going? tail of the latest log
 ```
 
-- **Branch:** each run works on a new branch, `agent/<task-slug>-<timestamp>`, cut from the base. Your working tree must be clean.
+- **Task refinement:** before anything runs, a read-only agent (`pipeline-refiner`) rewrites the task into a specific one: the issue it closes, an outcome-first title, what changes and where, acceptance criteria, out of scope, and assumptions. You accept, edit, keep your original, or quit.
+
+- **Branch:** every run starts a new branch (`<issue#>-<slug>`, or `agent/<slug>-<time>` without an issue). If that name is taken locally or on `origin`, the run timestamp is appended. Agents are told to stay on it, and agent-run stops before pushing if the run ended on another branch. Your working tree must be clean.
 - **Logs:** written to `~/.agent-runs/<repo>-<run>.log`. Use `tail -f` to watch a run.
 - **Pushing:** nothing is pushed unless you pass `--pr`.
 - **Throttling:** if Kiro throttles the run, it waits 2, 4, then 6 minutes and resumes from the files the run saved.
@@ -89,10 +113,19 @@ Tips:
 
 ## Run it from GitHub Actions
 
-`.github/workflows/agent-pipeline.yml` in a repo does the same thing: open Actions, choose
-agent-pipeline, then Run workflow and type a task. It runs on the self-hosted runner `roman-wsl`
-as the `kiro-runner` user, which has its own Kiro login (Builder ID). See `.github/RUNNER.md` in
-macro-tracker. The free Builder ID tier throttles long runs.
+Copy `.github/workflows/agent-pipeline.yml` and `ci.yml` into a repo that has the pipeline
+installed (`agent-run install`). Then open Actions, choose agent-pipeline, choose Run workflow,
+and type a task. The workflow:
+
+- runs on GitHub-hosted `ubuntu-latest` and logs in to Kiro with the repo secret `KIRO_API_KEY`;
+- runs the orchestrator on a new `agent/run-<N>` branch and opens a draft PR;
+- on PASS, calls `ci.yml` on that branch, and if CI is green, merges the PR and dispatches
+  `deploy.yml` (the repo must have one, or remove that line).
+
+It assumes a Node project (`npm ci`); adjust the setup steps for other stacks. Only people with
+write access can start it (`workflow_dispatch`). Keep it that way: the agents run with every tool
+trusted, so never trigger it from `pull_request_target`, issue comments, or anything an outsider
+controls, and never run it on a self-hosted runner in a public repo.
 
 ## Daily Dependabot review: `dependabot-review`
 
@@ -179,7 +212,11 @@ logins there, use a user cron or systemd timer instead, for example
 | Path | What |
 |---|---|
 | `bin/agent-run` | Local runner (symlinked into `~/.local/bin`) |
+| `bin/dependabot-review`, `scripts/dependabot_review.py` | Dependabot PR review, and its tests in `tests/test_dependabot_review.py` |
 | `scripts/build_agents.py` | Source for the agent prompts. Edit it, then run it to regenerate `.kiro/agents/` |
+| `.kiro/agents/` | Generated agent configs (symlinked into `~/.kiro/agents`) |
 | `scripts/gate.py`, `tests/test_gate.py` | The decision rules and their tests |
+| `scripts/pick_node.py`, `tests/test_pick_node.py` | Picks a Node release the target repo accepts |
 | `schemas/finding.schema.json` | The format every review stage writes |
+| `.github/workflows/` | The GitHub Actions version of the pipeline, and its CI |
 | `DESIGN.md` | Why it is built this way, and open questions |

@@ -1,0 +1,55 @@
+name: Artifact digest
+description: >-
+  SHA-256 over a fixed list of files in a directory, with a missing file
+  hashed as "absent". The Dependabot automation (dependabot-auto-pr.yml) passes
+  files between jobs as artifacts, and the jobs that check out PR code could
+  upload a forged artifact under another job's name. A job output cannot be
+  forged by another job, so each producer publishes this digest as an output
+  and each trusted consumer passes it back as `expected`, which fails the step
+  on any difference. The review and fix jobs compute the same digest inline,
+  because their checkout is the PR; keep the three copies identical.
+
+inputs:
+  dir:
+    description: Directory holding the files.
+    required: true
+  files:
+    description: Space-separated file names, relative to dir. Order matters.
+    required: true
+  expected:
+    description: When set, fail unless the digest equals this.
+    required: false
+    default: ''
+
+outputs:
+  digest:
+    description: The digest.
+    value: ${{ steps.digest.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - id: digest
+      shell: bash
+      env:
+        DIR: ${{ inputs.dir }}
+        FILES: ${{ inputs.files }}
+        EXPECTED: ${{ inputs.expected }}
+      run: |
+        set -euo pipefail
+        read -r -a names <<< "$FILES"
+        digest="$(
+          for f in "${names[@]}"; do
+            if [ -f "$DIR/$f" ]; then
+              printf '%s %s\n' "$f" "$(sha256sum < "$DIR/$f" | cut -d' ' -f1)"
+            else
+              printf '%s absent\n' "$f"
+            fi
+          done | sha256sum | cut -d' ' -f1
+        )"
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        if [ -n "$EXPECTED" ] && [ "$digest" != "$EXPECTED" ]; then
+          echo "::error::Files in $DIR do not match what the producing job published ($digest, expected $EXPECTED). Refusing to use them."
+          exit 1
+        fi
+        echo "digest $digest"

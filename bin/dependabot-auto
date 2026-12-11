@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+# dependabot-auto: install the Dependabot automation (GitHub Actions and two Kiro agents) in a repo.
+#
+#   dependabot-auto install [--repo DIR] [--force]   copy the template in and fill in the repo's parts
+#   dependabot-auto check   [--repo DIR]             report what is missing or differs from the template
+#
+# The template is templates/dependabot-auto/ in this toolkit. It mirrors a repo's layout: two
+# workflows, the artifact-digest action, the gate script and its tests, the two agents, and
+# docs/dependabot-automation.md, which explains the loop, its limits and its security model.
+#
+# install fills in what depends on the repo, from the repo's files:
+#   - workflow_run.workflows: the `name:` of every .github/workflows/ file that runs on
+#     pull_request. No such workflow: install stops, because nothing would wake the loop.
+#   - Node: setup-node reads .nvmrc, or the Node version file the repo has (.node-version,
+#     .tool-versions, package.json). With none, it uses the latest LTS release.
+#   - .NET: the fix job sets up .NET only if the repo has a *.csproj, *.fsproj or global.json,
+#     from global.json's SDK, else the project files' target frameworks.
+#   - GitHub Packages: the fix job sets the NuGet credential variables only if a nuget.config
+#     uses nuget.pkg.github.com, and sets the ones that file reads (%VAR%).
+# The workflow templates mark those optional parts with comment lines
+# `# >>> dependabot-auto: <block>` ... `# <<< dependabot-auto: <block>`. install keeps or
+# drops each block, rewrites it for the repo, and removes the marker lines.
+#
+# install never replaces a file that differs from what it would write, unless --force; then it
+# keeps the old copy under .git/dependabot-auto-backup/. It appends .dependabot-auto/ to
+# .gitignore. It never commits, pushes, or calls gh: review the change and commit it yourself.
+# check changes nothing, and exits 1 when something is missing.
+#
+# Per-repo setup that no file can do (docs/dependabot-automation.md -> Setup): a GitHub App,
+# the DEPENDABOT_APP_ID variable, and the DEPENDABOT_APP_PRIVATE_KEY and KIRO_API_KEY secrets.
+set -euo pipefail
+trap 'rc=$?; [ $rc -ne 0 ] && echo "dependabot-auto: stopped unexpectedly at line $LINENO (exit $rc)" >&2' ERR
+
+PIPELINE_HOME="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+TEMPLATE="$PIPELINE_HOME/templates/dependabot-auto"
+CMD='' REPO=. FORCE=0
+
+die() { echo "dependabot-auto: $*" >&2; exit 1; }
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+
+usage() { sed -n '2,/^[^#]/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    install|check) [ -z "$CMD" ] || die "one command at a time (see --help)"; CMD="$1" ;;
+    -h|--help) usage 0 ;;
+    --repo) [ -n "${2:-}" ] || die "--repo needs a directory"; REPO="$2"; shift ;;
+    --force) FORCE=1 ;;
+    *) die "unknown argument $1 (see --help)" ;;
+  esac
+  shift
+done
+[ -n "$CMD" ] || usage 1
+[ "$FORCE" = 0 ] || [ "$CMD" = install ] || die "--force only applies to install"
+[ -d "$TEMPLATE" ] || die "template not found: $TEMPLATE"
+command -v python3 >/dev/null || die "python3 not found"
+[ -d "$REPO" ] || die "no such directory: $REPO"
+cd "$REPO"
+git rev-parse --show-toplevel >/dev/null 2>&1 || die "not a git repo: $(pwd)"
+cd "$(git rev-parse --show-toplevel)"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# Render the template for this repo into $WORK/tree. Prints what it found, one line each;
+# lines starting "warning:" need the user's attention. Exit 3: no pull_request workflow.
+render() {
+  python3 - "$TEMPLATE" "$WORK/tree" "$1" <<'PY'
+import json, os, re, shutil, subprocess, sys
+import xml.etree.ElementTree as ET
+
+template, out, mode = sys.argv[1:4]
+PLACEHOLDER = "[__PR_CI_WORKFLOWS__]"
+OWN = {"dependabot-auto.yml", "dependabot-auto-pr.yml"}
+MARK = re.compile(r"^(\s*)# (>>>|<<<) dependabot-auto: ([\w-]+)")
+notes = []
+
+def note(s): notes.append(s)
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+# Tracked plus untracked-but-not-ignored files: what CI would see, without node_modules.
+files = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                       capture_output=True, text=True, check=True).stdout.split("\0")
+files = sorted(f for f in files if f and os.path.isfile(f))
+
+# ---------------------------------------------------------------- PR workflows
+def triggers_from_yaml(text):
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    on = doc.get("on", doc.get(True))  # YAML 1.1 reads a bare `on` key as true
+    name = doc.get("name") if isinstance(doc.get("name"), str) else None
+    if isinstance(on, str):
+        return name, {on}
+    if isinstance(on, list):
+        return name, {str(x) for x in on}
+    if isinstance(on, dict):
+        return name, {str(k) for k in on}
+    return name, set()
+
+def triggers_by_lines(text):
+    m = re.search(r"^name:\s*(.+?)\s*$", text, re.M)
+    name = re.sub(r"\s+#.*$", "", m.group(1)).strip("'\"") if m else None
+    m = re.search(r"^[\"']?on[\"']?\s*:(.*)$", text, re.M)
+    if not m:
+        return name, set()
+    inline = re.sub(r"\s+#.*$", "", m.group(1)).strip()
+    if inline:
+        return name, set(re.findall(r"[\w-]+", inline))
+    found, indent = set(), None
+    for line in text[m.end():].splitlines()[1:]:
+        if line.strip() == "" or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        k = re.match(r"^(\s+)(?:-\s*)?([\w-]+)", line)
+        if k and (indent is None or len(k.group(1)) <= indent):
+            indent = len(k.group(1))
+            found.add(k.group(2))
+    return name, found
+
+pr_workflows = []
+for f in files:
+    d, base = os.path.split(f)
+    if d != ".github/workflows" or not base.endswith((".yml", ".yaml")) or base in OWN:
+        continue
+    text = read(f)
+    name, triggers = triggers_from_yaml(text) or triggers_by_lines(text)
+    if "pull_request" not in triggers:
+        continue
+    if not name:
+        name = f  # GitHub names an unnamed workflow after its path
+        note(f"warning: {f} has no name:, so it is listed by its path")
+    if name not in pr_workflows:
+        pr_workflows.append(name)
+if pr_workflows:
+    note("PR workflows (wake the loop): " + ", ".join(pr_workflows))
+elif mode == "install":
+    print("no workflow in .github/workflows/ runs on pull_request, so nothing would wake the loop. "
+          "Add the repo's PR CI first (a workflow with `on: pull_request`), then run install again.")
+    sys.exit(3)
+else:
+    note("warning: no workflow in .github/workflows/ runs on pull_request; install will refuse")
+
+# ---------------------------------------------------------------- Node
+def node_setup():
+    for f in (".nvmrc", ".node-version"):
+        if read(f).strip():
+            return f
+    for f in files:
+        if f.startswith(".github/workflows/") and os.path.basename(f) not in OWN:
+            for v in re.findall(r"node-version-file:\s*['\"]?([^\s'\"#]+)", read(f)):
+                if os.path.isfile(v) and read(v).strip():
+                    return v
+    if re.search(r"^nodejs\s+\S", read(".tool-versions"), re.M):
+        return ".tool-versions"
+    try:
+        pkg = json.loads(read("package.json") or "{}")
+    except ValueError:
+        pkg = {}
+    if (pkg.get("volta") or {}).get("node") or (pkg.get("engines") or {}).get("node"):
+        return "package.json"
+    return None
+
+node_file = node_setup()
+if node_file:
+    note(f"Node: version from {node_file}")
+    node_line = f"node-version-file: {node_file}"
+else:
+    note("warning: no Node version file (.nvmrc); the workflows use the latest LTS. "
+         "Add one to pin it, e.g. node --version > .nvmrc")
+    node_line = "node-version: lts/*"
+
+# ---------------------------------------------------------------- .NET
+projects = [f for f in files if f.endswith((".csproj", ".fsproj", ".vbproj"))]
+global_jsons = sorted((f for f in files if os.path.basename(f) == "global.json"),
+                      key=lambda f: (f.count("/"), f))
+dotnet = None
+if projects or global_jsons:
+    for gj in global_jsons:
+        try:
+            if (json.loads(read(gj)).get("sdk") or {}).get("version"):
+                dotnet = ("global-json-file", gj)
+                break
+        except ValueError:
+            continue
+    if dotnet and len(global_jsons) > 1:
+        note(f"warning: several global.json files; the fix job uses {dotnet[1]}")
+    if not dotnet:
+        versions = set()
+        for f in projects + [f for f in files if os.path.basename(f) == "Directory.Build.props"]:
+            for tfms in re.findall(r"<TargetFrameworks?>([^<]*)</", read(f)):
+                for m in re.finditer(r"\bnet(?:coreapp)?(\d+)\.(\d+)", tfms):
+                    if int(m.group(1)) >= 3:
+                        versions.add((int(m.group(1)), int(m.group(2))))
+        if not versions:
+            for f in files:
+                if f.startswith(".github/workflows/"):
+                    for a, b in re.findall(r"(?:dotnet-version|DOTNET_VERSION):\s*['\"]?(\d+)\.(\d+)", read(f)):
+                        versions.add((int(a), int(b)))
+        if not versions:
+            versions = {(10, 0)}
+            note("warning: found no .NET version (global.json, TargetFramework); the fix job "
+                 "sets up 10.0.x. Edit dependabot-auto-pr.yml if that is wrong")
+        dotnet = ("dotnet-version", [f"{a}.{b}.x" for a, b in sorted(versions)])
+    shown = dotnet[1] if dotnet[0] == "global-json-file" else ", ".join(dotnet[1])
+    note(f".NET: fix job sets up .NET from {shown}")
+else:
+    note(".NET: none found; no .NET setup")
+
+# ---------------------------------------------------------------- GitHub Packages (NuGet)
+def feed_vars(path):
+    """(username vars, password vars) a nuget.config reads for its nuget.pkg.github.com sources."""
+    text = read(path)
+    if "nuget.pkg.github.com" not in text:
+        return None
+    users, secrets = [], []
+    try:
+        root = ET.fromstring(text)
+        names = {a.get("key") for a in root.iterfind("./packageSources/add")
+                 if "nuget.pkg.github.com" in (a.get("value") or "")}
+        for src in root.iterfind("./packageSourceCredentials/*"):
+            if src.tag.replace("_x0020_", " ") not in names:
+                continue
+            for a in src.iterfind("add"):
+                m = re.fullmatch(r"%(\w+)%", a.get("value") or "")
+                key = (a.get("key") or "").lower()
+                if m and key == "username":
+                    users.append(m.group(1))
+                elif m and key in ("cleartextpassword", "password"):
+                    secrets.append(m.group(1))
+    except ET.ParseError:
+        note(f"warning: could not parse {path}")
+    return users, secrets
+
+nuget = None
+for f in files:
+    if os.path.basename(f).lower() == "nuget.config":
+        found = feed_vars(f)
+        if found is None:
+            continue
+        nuget = nuget or ([], [])
+        for i in (0, 1):
+            nuget[i].extend(v for v in found[i] if v not in nuget[i])
+        note(f"GitHub Packages: {f} uses nuget.pkg.github.com")
+if nuget and not (nuget[0] or nuget[1]):
+    nuget = (["GH_PACKAGES_USER"], ["GH_PACKAGES_TOKEN"])
+    note("warning: the nuget.config names no %VAR% credentials for nuget.pkg.github.com; the fix "
+         "job sets GH_PACKAGES_USER and GH_PACKAGES_TOKEN. Point the config at those, or edit the job")
+if nuget:
+    note("GitHub Packages: fix job sets " + ", ".join(nuget[0] + nuget[1]))
+
+# ---------------------------------------------------------------- rendering
+def block(name, indent):
+    """The lines that replace a marked block, or [] to drop it."""
+    if name == "dotnet":
+        if not dotnet:
+            return []
+        lines = ["- uses: actions/setup-dotnet@v6", "  with:"]
+        if dotnet[0] == "global-json-file":
+            lines.append(f"    global-json-file: {dotnet[1]}")
+        elif len(dotnet[1]) == 1:
+            lines.append(f"    dotnet-version: {dotnet[1][0]}")
+        else:
+            lines += ["    dotnet-version: |"] + [f"      {v}" for v in dotnet[1]]
+    elif name == "nuget-github-packages":
+        if not nuget:
+            return []
+        lines = ["env:",
+                 "  # NuGet packages from GitHub Packages: the credential variables the",
+                 "  # repo's nuget.config reads, filled from this job's read-only token."]
+        lines += [f"  {v}: ${{{{ github.actor }}}}" for v in nuget[0]]
+        lines += [f"  {v}: ${{{{ github.token }}}}" for v in nuget[1]]
+    else:
+        sys.exit(f"template error: unknown block {name}")
+    return [indent + l for l in lines]
+
+def render(text, path):
+    lines, out_lines, i = text.split("\n"), [], 0
+    while i < len(lines):
+        m = MARK.match(lines[i])
+        if not m:
+            out_lines.append(lines[i])
+            i += 1
+            continue
+        indent, kind, name = m.groups()
+        if kind != ">>>":
+            sys.exit(f"template error: {path}: unmatched end of block {name}")
+        j = i + 1
+        while j < len(lines) and not (MARK.match(lines[j]) and MARK.match(lines[j]).group(3) == name):
+            j += 1
+        if j == len(lines):
+            sys.exit(f"template error: {path}: block {name} has no end")
+        out_lines += block(name, indent)
+        i = j + 1
+    text = "\n".join(out_lines).replace("node-version-file: .nvmrc", node_line)
+    if pr_workflows:
+        text = text.replace(PLACEHOLDER, json.dumps(pr_workflows, ensure_ascii=False))
+    return text
+
+for dirpath, _, names in os.walk(template):
+    for n in names:
+        src = os.path.join(dirpath, n)
+        rel = os.path.relpath(src, template)
+        dst = os.path.join(out, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if rel.startswith(".github/workflows/"):
+            with open(src, encoding="utf-8") as f:
+                rendered = render(f.read(), rel)
+            try:
+                import yaml
+                yaml.safe_load(rendered)
+            except ImportError:
+                pass
+            with open(dst, "w", encoding="utf-8") as f:
+                f.write(rendered)
+        else:
+            shutil.copyfile(src, dst)
+print("\n".join(notes))
+PY
+}
+
+rc=0
+facts="$(render "$CMD")" || rc=$?
+[ "$rc" = 3 ] && die "$facts"
+[ "$rc" = 0 ] || die "could not render the template (exit $rc): $facts"
+
+say "Repo: $(pwd)"
+while IFS= read -r line; do echo "  $line"; done <<<"$facts"
+echo
+
+FILES=()
+while IFS= read -r -d '' f; do FILES+=("${f#./}"); done < <(cd "$WORK/tree" && find . -type f -print0 | sort -z)
+added=() replaced=() kept=() missing=() differ=()
+backup=".git/dependabot-auto-backup/$(date +%Y%m%d-%H%M%S)"
+for f in "${FILES[@]}"; do
+  if [ ! -e "$f" ]; then
+    if [ "$CMD" = install ]; then
+      mkdir -p "$(dirname "$f")" && cp "$WORK/tree/$f" "$f"; added+=("$f")
+    else missing+=("$f"); fi
+  elif ! cmp -s "$WORK/tree/$f" "$f"; then
+    if [ "$CMD" = install ] && [ "$FORCE" = 1 ]; then
+      mkdir -p "$backup/$(dirname "$f")" && cp -p "$f" "$backup/$f"
+      cp "$WORK/tree/$f" "$f"; replaced+=("$f")
+    elif [ "$CMD" = install ]; then kept+=("$f")
+    else differ+=("$f"); fi
+  fi
+done
+
+# .dependabot-auto/ must be ignored in the repo itself (not just on this machine), so the
+# fix job's `git add -A` picks up only the source change.
+ignored=0
+if [ -f .gitignore ] && tr -d '\r' < .gitignore | grep -qE '^[[:space:]]*(/|\*\*/)?\.dependabot-auto/?[[:space:]]*$'; then ignored=1; fi
+gitignore_changed=0
+if [ "$ignored" = 0 ] && [ "$CMD" = install ]; then
+  # Start on a new line even if .gitignore has no trailing newline.
+  [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ] && echo >> .gitignore
+  printf '%s\n' "# Dependabot automation's work directory (.github/workflows/dependabot-auto-pr.yml)." \
+    ".dependabot-auto/" >> .gitignore
+  gitignore_changed=1 ignored=1
+fi
+
+# An escalation mentions the catch-all owner of the first CODEOWNERS GitHub reads.
+owners_file='' owner=''
+for f in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+  if [ -f "$f" ]; then owners_file="$f"; owner="$(awk '$1 == "*" && NF > 1 { o = $2 } END { print o }' "$f")"; break; fi
+done
+
+# install fails only when it left a file alone; check fails on anything missing.
+problems=0 setup=0
+if [ "$CMD" = install ]; then
+  for f in "${added[@]}"; do echo "  added     $f"; done
+  for f in "${replaced[@]}"; do echo "  replaced  $f (old copy in $backup/)"; done
+  for f in "${kept[@]}"; do echo "  kept      $f (yours differs from the template; --force replaces it)"; done
+  [ "$gitignore_changed" = 1 ] && echo "  appended  .dependabot-auto/ to .gitignore"
+  if [ ${#added[@]} -eq 0 ] && [ ${#replaced[@]} -eq 0 ] && [ ${#kept[@]} -eq 0 ] && [ "$gitignore_changed" = 0 ]; then
+    echo "  Nothing to change."
+  fi
+  [ ${#kept[@]} -eq 0 ] || problems=1
+else
+  for f in "${missing[@]}"; do echo "  missing   $f"; done
+  for f in "${differ[@]}"; do echo "  differs   $f (from what install would write now)"; done
+  [ ${#missing[@]} -eq 0 ] && [ ${#differ[@]} -eq 0 ] || problems=1
+  [ "$ignored" = 1 ] || { echo "  missing   .dependabot-auto/ in .gitignore"; setup=1; }
+fi
+if [ -z "$owners_file" ]; then
+  echo "  missing   CODEOWNERS (.github/CODEOWNERS): an escalation would mention nobody"; setup=1
+elif [ -z "$owner" ]; then
+  echo "  missing   a catch-all owner ('* @org/team') in $owners_file: an escalation would mention nobody"; setup=1
+fi
+if grep -q '^warning: no Node version file' <<<"$facts"; then
+  echo "  missing   .nvmrc (the workflows fall back to the latest Node LTS)"; setup=1
+fi
+if grep -q '^warning: no workflow' <<<"$facts"; then setup=1; fi
+[ "$CMD" = install ] || [ "$setup" = 0 ] || problems=1
+
+echo
+say "Setup that no file can do (docs/dependabot-automation.md -> Setup):"
+cat <<'EOF'
+  1. A GitHub App in your org, installed on this repo: read and write on Contents, Pull
+     requests, Issues, Workflows; read on Checks, Commit statuses, Actions, Dependabot alerts.
+  2. gh variable set DEPENDABOT_APP_ID --body <app id>
+     gh secret set DEPENDABOT_APP_PRIVATE_KEY < key.pem
+  3. gh secret set KIRO_API_KEY        (a Kiro API key; optional: variable KIRO_MODEL)
+  4. Merge the files to the default branch: workflow_run and schedule run only that copy.
+EOF
+
+if [ "$CMD" = install ]; then
+  echo
+  say "Nothing was committed or pushed. Review and commit:"
+  git status --short -- "${FILES[@]}" .gitignore
+  echo "Test the gate here with: node --test scripts/tests/dependabot-auto.test.mjs"
+fi
+exit "$problems"

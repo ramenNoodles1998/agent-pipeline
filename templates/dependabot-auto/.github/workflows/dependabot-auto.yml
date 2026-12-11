@@ -1,0 +1,108 @@
+# Takes Dependabot PRs from opened to merged without a person, unless the
+# problem is too big to handle unattended.
+#
+#   CI finishes on a Dependabot PR ─┐
+#   every two hours on weekdays ────┼─> select ─> one run of dependabot-auto-pr.yml per PR
+#   workflow_dispatch (one PR) ─────┘
+#
+# The per-PR loop (plan → review → decide → fix → finalize) lives in
+# dependabot-auto-pr.yml; the decisions themselves are made by
+# scripts/dependabot-auto.mjs, not by a model. A fix pushed by the loop runs CI
+# again, and CI finishing re-enters the loop here. docs/dependabot-automation.md
+# has the setup (a GitHub App and three settings) and the rules.
+#
+# Installed by `dependabot-auto install` from the agent-pipeline toolkit, which
+# also filled in the workflow list below. Run `dependabot-auto check` after
+# adding or renaming a CI workflow.
+#
+# Why workflow_run and not pull_request: a pull_request run that Dependabot
+# triggers gets a read-only token and no Actions secrets. workflow_run runs in
+# the default branch's context, from the default branch's copy of this file,
+# so a Dependabot PR cannot change the workflow that judges it.
+name: Dependabot automation
+
+on:
+  workflow_run:
+    # The PR CI workflows: the `name:` of every workflow in .github/workflows/
+    # that runs on pull_request. `dependabot-auto install` replaces the
+    # placeholder below with them. Keep in step with .github/workflows/; a
+    # workflow missing here still counts as a check, it just does not wake the
+    # loop.
+    workflows: [__PR_CI_WORKFLOWS__]
+    types: [completed]
+  schedule:
+    # Catches anything a workflow_run missed (a PR that only needed a branch
+    # update, a deferred PR whose wait is over). Every two hours from 13:23 to
+    # 23:23 UTC, Monday to Friday; move it to your team's working hours.
+    - cron: '23 13-23/2 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'One Dependabot PR number (blank: every open one)'
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  select:
+    name: Pick PRs
+    # A workflow_run for anything but a Dependabot PR branch is not ours.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.pick.outputs.prs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - id: pick
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_run ]; then
+            node scripts/dependabot-auto.mjs list --head "$HEAD_BRANCH"
+          elif [ -n "$INPUT_PR" ]; then
+            if ! [[ "$INPUT_PR" =~ ^[0-9]+$ ]]; then echo "::error::pr must be a number, got '$INPUT_PR'."; exit 1; fi
+            echo "prs=[$INPUT_PR]" >> "$GITHUB_OUTPUT"
+          else
+            node scripts/dependabot-auto.mjs list
+          fi
+
+  pr:
+    name: PR
+    needs: select
+    if: needs.select.outputs.prs != '' && needs.select.outputs.prs != '[]'
+    strategy:
+      # One at a time: a merge moves the base branch, and the next PR has to be
+      # judged against the base it would land on.
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.select.outputs.prs) }}
+    # One loop per PR at a time; a second trigger waits for the first.
+    concurrency:
+      group: dependabot-auto-pr-${{ matrix.pr }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/dependabot-auto-pr.yml
+    with:
+      pr: ${{ matrix.pr }}
+    secrets: inherit

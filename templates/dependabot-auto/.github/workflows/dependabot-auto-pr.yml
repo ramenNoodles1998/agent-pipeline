@@ -1,0 +1,497 @@
+# One pass of the Dependabot loop for one PR. Called by dependabot-auto.yml.
+#
+#   plan      trusted code, read-only app token    facts + next step
+#   review    PR code, no write token, Kiro key    reviewer agent: findings P0-P3
+#   decide    trusted code, no token               merge / fix / defer / escalate
+#   fix       PR code, no write token, Kiro key    fixer agent edits and verifies; a patch comes out
+#   finalize  trusted code, write app token        approve + merge, push the patch, label, comment
+#
+# The split is the security model. The jobs that check out the PR run its
+# dependencies (fix runs npm ci and the test suites), so they hold nothing that
+# can write to the repository; a malicious package there can at worst spend
+# Kiro credits. The jobs holding the app token run only the default branch's
+# code and treat what the PR jobs produced as data: the patch is applied with
+# `git apply`, never executed, and refused if it touches .github/, the agents,
+# or the gate script (scripts/dependabot-auto.mjs).
+#
+# Files move between jobs as artifacts, and any job in the run can upload one,
+# including the fix job, which runs the PR's dependencies. So no consumer
+# trusts an artifact by name alone: each producer publishes a digest of its
+# files as a job output (which no other job can write), and each consumer
+# downloads by exact name and checks it (.github/actions/artifact-digest).
+#
+# CodeQL flags the two PR checkouts below (actions/untrusted-checkout) because
+# they run in a workflow_run context with secrets. That is deliberate: they are
+# the jobs that have to read the PR, and they hold only KIRO_API_KEY and a
+# read-only GITHUB_TOKEN. docs/dependabot-automation.md → Security model.
+#
+# Installed by `dependabot-auto install` from the agent-pipeline toolkit. The
+# toolchain steps in the fix job (Node, .NET, the GitHub Packages feed) were
+# generated from this repo's files; docs/dependabot-automation.md → Install.
+name: Dependabot automation (one PR)
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        type: number
+        required: true
+
+permissions: {}
+
+env:
+  WORK: ${{ github.workspace }}/.dependabot-auto
+  ARTIFACT: dependabot-auto-${{ inputs.pr }}
+  # The files in each artifact, in the order their digest is taken.
+  PLAN_FILES: facts.json plan.json pr.json pr-body.md ci-logs.txt
+  REVIEW_FILES: findings.json notes.md
+  DECISION_FILES: decision.json blocking.json
+  FIX_FILES: fix.patch fix-result.json
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    # Plan waits up to 20 minutes for checks still running (CI_WAIT_MS).
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      # GitHub does not copy secrets or variables into a repo created from a
+      # template, so say what is missing instead of failing on an empty string.
+      - name: Check the automation is configured
+        env:
+          APP_ID: ${{ vars.DEPENDABOT_APP_ID }}
+          HAS_KEY: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+          HAS_KIRO: ${{ secrets.KIRO_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          [ -n "$APP_ID" ] || { echo "::error::Repository variable DEPENDABOT_APP_ID is not set."; missing=1; }
+          [ "$HAS_KEY" = true ] || { echo "::error::Repository secret DEPENDABOT_APP_PRIVATE_KEY is not set."; missing=1; }
+          [ "$HAS_KIRO" = true ] || { echo "::error::Repository secret KIRO_API_KEY is not set."; missing=1; }
+          if [ "$missing" = 1 ]; then
+            echo "::error::Dependabot automation needs a GitHub App and a Kiro API key. See docs/dependabot-automation.md → Setup."
+            exit 1
+          fi
+
+      # `app-id` rather than v3's `client-id`: actionlint still requires app-id
+      # for this action.
+      - name: App token (read-only)
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-issues: read
+          permission-checks: read
+          permission-statuses: read
+          permission-actions: read
+          permission-vulnerability-alerts: read
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ inputs.pr }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          node scripts/dependabot-auto.mjs plan --pr "$PR" --dir "$WORK" --bot "$BOT"
+
+      - id: digest
+        uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ env.WORK }}
+          files: ${{ env.PLAN_FILES }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT }}-plan
+          path: ${{ env.WORK }}
+          include-hidden-files: true
+          retention-days: 7
+
+  review:
+    # The `#<pr>` suffix is how plan counts agent jobs per PR for the weekly
+    # budget (MAX_AGENT_RUNS_PER_WEEK); keep it.
+    name: 'Review (agent) #${{ inputs.pr }}'
+    needs: plan
+    if: needs.plan.outputs.action == 'review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.head_sha }}
+          # The reviewer diffs against origin/<base branch>.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-plan
+          path: ${{ env.WORK }}
+
+      - name: Install Kiro CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL https://cli.kiro.dev/install | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # A failed or timed-out review is not a job failure: decide counts it,
+      # and three in a row on one change defer the PR.
+      - name: Review
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+          KIRO_MODEL: ${{ vars.KIRO_MODEL }}
+          # Read-only; lets the agent read upstream release notes from the
+          # GitHub API without hitting the anonymous rate limit.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          kiro-cli chat --no-interactive --trust-all-tools --agent-engine v2 \
+            --agent dependabot-reviewer ${KIRO_MODEL:+--model "$KIRO_MODEL"} \
+            "Review the Dependabot PR checked out here. Inputs are in .dependabot-auto/. Write .dependabot-auto/findings.json and .dependabot-auto/notes.md, then finish."
+
+      # Only the two files the reviewer was asked for leave this job.
+      - name: Collect the review
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          for f in $REVIEW_FILES; do [ -f "$WORK/$f" ] && cp "$WORK/$f" "$RUNNER_TEMP/out/"; done; true
+
+      - id: digest
+        if: always()
+        env:
+          DIR: ${{ runner.temp }}/out
+          FILES: ${{ env.REVIEW_FILES }}
+        # Inline, not the artifact-digest action: this job's checkout is the PR,
+        # so a local action would be the PR's copy. Same algorithm as the action.
+        run: |
+          set -euo pipefail
+          digest="$(
+            for f in $FILES; do
+              if [ -f "$DIR/$f" ]; then printf '%s %s\n' "$f" "$(sha256sum < "$DIR/$f" | cut -d' ' -f1)"
+              else printf '%s absent\n' "$f"; fi
+            done | sha256sum | cut -d' ' -f1
+          )"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ env.ARTIFACT }}-review
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 7
+
+  decide:
+    name: Decide
+    needs: [plan, review]
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.action == 'review' || needs.plan.outputs.action == 'decide')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      outcome: ${{ steps.decide.outputs.outcome }}
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-plan
+          path: ${{ runner.temp }}/in/plan
+
+      - uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ runner.temp }}/in/plan
+          files: ${{ env.PLAN_FILES }}
+          expected: ${{ needs.plan.outputs.digest }}
+
+      # Skipped when the plan carried an earlier review over. A review job that
+      # timed out published no digest; its artifact, if any, is not used.
+      - if: needs.review.outputs.digest != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-review
+          path: ${{ runner.temp }}/in/review
+        continue-on-error: true
+
+      - if: needs.review.outputs.digest != ''
+        uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ runner.temp }}/in/review
+          files: ${{ env.REVIEW_FILES }}
+          expected: ${{ needs.review.outputs.digest }}
+
+      - name: Assemble the verified inputs
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          for f in $PLAN_FILES; do [ -f "$RUNNER_TEMP/in/plan/$f" ] && cp "$RUNNER_TEMP/in/plan/$f" "$WORK/"; done
+          for f in $REVIEW_FILES; do [ -f "$RUNNER_TEMP/in/review/$f" ] && cp "$RUNNER_TEMP/in/review/$f" "$WORK/"; done
+          true
+
+      - name: Decide
+        id: decide
+        run: node scripts/dependabot-auto.mjs decide --dir "$WORK"
+
+      - id: digest
+        uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ env.WORK }}
+          files: ${{ env.DECISION_FILES }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT }}-decision
+          path: |
+            ${{ env.WORK }}/decision.json
+            ${{ env.WORK }}/blocking.json
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 7
+
+  fix:
+    name: 'Fix (agent) #${{ inputs.pr }}'
+    needs: [plan, decide]
+    if: always() && needs.decide.outputs.outcome == 'fix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    # >>> dependabot-auto: nuget-github-packages (kept only when a nuget.config uses nuget.pkg.github.com)
+    env:
+      # NuGet packages from GitHub Packages: the credential variables the
+      # repo's nuget.config reads, filled from this job's read-only token.
+      GH_PACKAGES_USER: ${{ github.actor }}
+      GH_PACKAGES_TOKEN: ${{ github.token }}
+    # <<< dependabot-auto: nuget-github-packages
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      # >>> dependabot-auto: dotnet (kept only for repos with *.csproj, *.fsproj or global.json)
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      # <<< dependabot-auto: dotnet
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-plan
+          path: ${{ env.WORK }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-decision
+          path: ${{ env.WORK }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-review
+          path: ${{ env.WORK }}
+        continue-on-error: true
+
+      - name: Install Kiro CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL https://cli.kiro.dev/install | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Like the review, a fixer that fails or runs out of time is a spent
+      # round, not a failed job; finalize counts it.
+      - name: Fix
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+          KIRO_MODEL: ${{ vars.KIRO_MODEL }}
+        run: |
+          set -euo pipefail
+          kiro-cli chat --no-interactive --trust-all-tools --agent-engine v2 \
+            --agent dependabot-fixer ${KIRO_MODEL:+--model "$KIRO_MODEL"} \
+            "Make the Dependabot PR checked out here land. The blockers and inputs are in .dependabot-auto/. Leave your changes in the working tree and write .dependabot-auto/fix-result.json, then finish."
+
+      # .dependabot-auto/ and build output are gitignored, so this is exactly
+      # the source change the fixer made.
+      - name: Collect the patch
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          git add -A
+          git diff --cached --binary HEAD > "$RUNNER_TEMP/out/fix.patch"
+          git diff --cached --stat HEAD
+          if [ -f "$WORK/fix-result.json" ]; then cp "$WORK/fix-result.json" "$RUNNER_TEMP/out/"; fi
+
+      - id: digest
+        if: always()
+        env:
+          DIR: ${{ runner.temp }}/out
+          FILES: ${{ env.FIX_FILES }}
+        # Inline, not the artifact-digest action: this job's checkout is the PR,
+        # so a local action would be the PR's copy. Same algorithm as the action.
+        run: |
+          set -euo pipefail
+          digest="$(
+            for f in $FILES; do
+              if [ -f "$DIR/$f" ]; then printf '%s %s\n' "$f" "$(sha256sum < "$DIR/$f" | cut -d' ' -f1)"
+              else printf '%s absent\n' "$f"; fi
+            done | sha256sum | cut -d' ' -f1
+          )"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ env.ARTIFACT }}-fix
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  finalize:
+    name: Finalize
+    needs: [plan, review, decide, fix]
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      needs.plan.outputs.action != 'skip' && needs.plan.outputs.action != 'wait' &&
+      needs.decide.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          # Merging a github-actions bump changes .github/workflows/, which an
+          # app token can only do with this. Fix patches never may: the gate
+          # refuses any that touch .github/.
+          permission-workflows: write
+
+      # A push made with the app token runs CI again (a GITHUB_TOKEN push would
+      # not), and that CI run is what brings the PR back to this workflow.
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-plan
+          path: ${{ runner.temp }}/in/plan
+
+      - uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ runner.temp }}/in/plan
+          files: ${{ env.PLAN_FILES }}
+          expected: ${{ needs.plan.outputs.digest }}
+
+      - if: needs.decide.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-decision
+          path: ${{ runner.temp }}/in/decision
+
+      - if: needs.decide.result == 'success'
+        uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ runner.temp }}/in/decision
+          files: ${{ env.DECISION_FILES }}
+          expected: ${{ needs.decide.outputs.digest }}
+
+      # A fix job that failed or timed out before publishing a digest leaves
+      # nothing usable; finalize counts that as a spent round.
+      - if: needs.fix.outputs.digest != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.ARTIFACT }}-fix
+          path: ${{ runner.temp }}/in/fix
+        continue-on-error: true
+
+      - if: needs.fix.outputs.digest != ''
+        uses: ./.github/actions/artifact-digest
+        with:
+          dir: ${{ runner.temp }}/in/fix
+          files: ${{ env.FIX_FILES }}
+          expected: ${{ needs.fix.outputs.digest }}
+
+      - name: Assemble the verified inputs
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          for f in $PLAN_FILES; do [ -f "$RUNNER_TEMP/in/plan/$f" ] && cp "$RUNNER_TEMP/in/plan/$f" "$WORK/"; done
+          for f in $DECISION_FILES; do [ -f "$RUNNER_TEMP/in/decision/$f" ] && cp "$RUNNER_TEMP/in/decision/$f" "$WORK/"; done
+          for f in $FIX_FILES; do [ -f "$RUNNER_TEMP/in/fix/$f" ] && cp "$RUNNER_TEMP/in/fix/$f" "$WORK/"; done
+          true
+
+      - name: Finalize
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          set -euo pipefail
+          # The catch-all owner in CODEOWNERS is who an escalation mentions.
+          # GitHub reads the first of these that exists. No file, no mention.
+          CODEOWNERS_TEAM=""
+          for f in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+            if [ -f "$f" ]; then
+              CODEOWNERS_TEAM="$(awk '$1 == "*" { owner = $2 } END { sub(/^@/, "", owner); print owner }' "$f")"
+              break
+            fi
+          done
+          export CODEOWNERS_TEAM
+          node scripts/dependabot-auto.mjs finalize --dir "$WORK" --bot "$BOT"

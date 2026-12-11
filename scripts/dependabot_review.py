@@ -37,6 +37,8 @@ merges, so a one-approval rule is met by this account.
 
 Environment: DEPENDABOT_REVIEW_HOME (default ~/.agent-runs/dependabot) holds state and reports;
 DEPENDABOT_REVIEW_CACHE (default ~/.cache/dependabot-review) holds clones and worktrees.
+DEPENDABOT_REVIEW_ENGINE (default v3) is the Kiro agent engine. V3 enforces the reviewer's deny
+rules; V2 with --trust-all-tools does not.
 """
 from __future__ import annotations
 
@@ -390,11 +392,18 @@ def drop_worktree(wt: Path) -> None:
     shutil.rmtree(wt, ignore_errors=True)
 
 
+def engine() -> str:
+    e = os.environ.get("DEPENDABOT_REVIEW_ENGINE", "v3")
+    if e not in ("v2", "v3"):
+        raise SystemExit(f"DEPENDABOT_REVIEW_ENGINE must be v2 or v3, got {e!r}")
+    return e
+
+
 def run_agent(wt: Path, model: str | None, timeout: int, transcript: Path) -> int:
     prompt = (f"Review the Dependabot PR checked out here. Inputs are in .dependabot-review/ "
-              f"(pr.json, pr-body.md). Findings follow the schema at {SCHEMA}. Write "
+              f"(pr.json, pr-body.md, ci-logs.txt). Findings follow the schema at {SCHEMA}. Write "
               ".dependabot-review/findings.json and .dependabot-review/notes.md, then finish.")
-    cmd = ["kiro-cli", "chat", "--no-interactive", "--trust-all-tools", "--agent-engine", "v2",
+    cmd = ["kiro-cli", "chat", "--no-interactive", "--trust-all-tools", "--agent-engine", engine(),
            "--agent", AGENT]
     if model:
         cmd += ["--model", model]

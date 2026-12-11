@@ -171,7 +171,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          kiro-cli chat --no-interactive --trust-all-tools --agent-engine v2 \
+          kiro-cli chat --no-interactive --trust-all-tools --agent-engine v3 \
             --agent dependabot-reviewer ${KIRO_MODEL:+--model "$KIRO_MODEL"} \
             "Review the Dependabot PR checked out here. Inputs are in .dependabot-auto/. Write .dependabot-auto/findings.json and .dependabot-auto/notes.md, then finish."
 
@@ -353,7 +353,7 @@ jobs:
           KIRO_MODEL: ${{ vars.KIRO_MODEL }}
         run: |
           set -euo pipefail
-          kiro-cli chat --no-interactive --trust-all-tools --agent-engine v2 \
+          kiro-cli chat --no-interactive --trust-all-tools --agent-engine v3 \
             --agent dependabot-fixer ${KIRO_MODEL:+--model "$KIRO_MODEL"} \
             "Make the Dependabot PR checked out here land. The blockers and inputs are in .dependabot-auto/. Leave your changes in the working tree and write .dependabot-auto/fix-result.json, then finish."
 

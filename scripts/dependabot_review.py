@@ -10,6 +10,8 @@ For each open Dependabot PR whose head commit has not been reviewed yet:
   4. Write a report under ~/.agent-runs/dependabot/<date>/ and, with --post, keep one comment on
      the PR up to date. It approves or merges only in repos you name with --approve-repo or
      --auto-merge-repo, and it never closes anything.
+Repos that run their own Dependabot automation (.github/workflows/dependabot-auto.yml on the default
+branch, installed with bin/dependabot-auto) are skipped.
 
 Usage:
   dependabot-review                      review new PRs, write reports, post nothing
@@ -64,6 +66,12 @@ SCHEMA = PIPELINE_HOME / "schemas" / "finding.schema.json"
 MARKER = "<!-- dependabot-review -->"
 CREW_KEY = "agent-pipeline:dependabot-review"
 MAX_ERRORS = 3  # failed reviews of one head commit before the run stops retrying it
+# P0 rules the reviewer may use only with hard evidence. They head the comment and the digest.
+ESCALATION_RULES = ("malicious-package", "compromised-package", "prompt-injection", "security-unfixable")
+# A repo with this workflow on its default branch handles its own Dependabot PRs (bin/dependabot-auto).
+AUTOMATION_WORKFLOW = ".github/workflows/dependabot-auto.yml"
+CI_LOG_LINES = 200        # last lines of each failed job's log handed to the reviewer
+CI_LOG_LIMIT = 120_000    # characters, all failed jobs together
 SEVERITIES = ("P0", "P1", "P2", "P3")
 CATEGORIES = ("architecture", "functionality", "security", "semantic", "maintainability",
               "ux", "accessibility", "qa")
@@ -170,6 +178,35 @@ def bump_findings(bumps: list[dict]) -> list[dict]:
             for b in bumps if b["type"] == "downgrade"]
 
 
+def job_id(link: str | None) -> str | None:
+    """The Actions job ID in a check's link (.../actions/runs/<run>/job/<job>), if it has one."""
+    m = re.search(r"/job/(\d+)", link or "")
+    return m.group(1) if m else None
+
+
+_TERMINAL_CODES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def fetch_job_log(repo: str, job: str) -> str:
+    # gh refuses to print text with terminal codes unless told to; they are stripped here instead.
+    r = sh(["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job}/logs"],
+           check=False, timeout=120)
+    return _TERMINAL_CODES.sub("", r.stdout) if r.returncode == 0 else ""
+
+
+def failed_logs(repo: str, ci: dict, fetch=fetch_job_log) -> str:
+    """The tail of each failed Actions job's log, for the reviewer to explain the failure.
+    Checks that are not Actions jobs (no job ID in the link) are left out."""
+    parts = []
+    for c in ci["failed"]:
+        job = job_id(c.get("link"))
+        if not job:
+            continue
+        tail = "\n".join((fetch(repo, job) or "").splitlines()[-CI_LOG_LINES:])
+        parts.append(f"===== {c['name']} ({c.get('link')})\n{tail}")
+    return "\n\n".join(parts)[-CI_LOG_LIMIT:]
+
+
 # --------------------------------------------------------------------------- findings + verdict
 
 def validate_findings(doc) -> list[dict]:
@@ -196,6 +233,9 @@ def verdict(findings: list[dict]) -> dict:
     """One round, no fix loop: gate.py's PASS means no criticals; anything else needs a human."""
     g = decide(1, 1, [], findings)
     g["verdict"] = "NO_CRITICALS" if g["decision"] == "PASS" else "NEEDS_HUMAN"
+    # Counted only after the gate: an escalation without evidence was downgraded and is not one.
+    g["escalations"] = sorted({f["rule"] for f in g["blocking"]
+                               if f["severity"] == "P0" and f["rule"] in ESCALATION_RULES})
     return g
 
 
@@ -218,6 +258,9 @@ def render(pr: dict, bumps: list[dict], ci: dict, gate: dict, notes: str, head_s
     v = gate["verdict"]
     head = ("✅ **No criticals.** Nothing P0/P1 found."
             if v == "NO_CRITICALS" else "⚠️ **Needs a human.** P0/P1 findings below.")
+    if gate.get("escalations"):
+        head = (f"🛑 **Escalation: {', '.join(gate['escalations'])}.** Do not merge this PR until a "
+                "person has checked the evidence below.")
     lines = [MARKER, f"<!-- sha={head_sha} -->", "### Dependency review", "", head, ""]
     if bumps:
         lines += ["| Package | From | To | Jump |", "|---|---|---|---|"]
@@ -568,7 +611,7 @@ def review_one(item: dict, args, run_dir: Path, prev: dict | None = None) -> dic
     stem.with_suffix(".md").write_text(body)
     stem.with_suffix(".json").write_text(json.dumps(gate, indent=2))
     result.update(status=gate["verdict"], blocking=len(gate["blocking"]), nits=len(gate["backlog"]),
-                  report=str(stem.with_suffix(".md")))
+                  escalations=gate["escalations"], report=str(stem.with_suffix(".md")))
     if args.post:
         result["comment"] = post_comment(repo, number, body)
     if args.approve_repo:
@@ -621,6 +664,7 @@ def review_with_agent(repo: str, number: int, pr: dict, head_sha: str, bumps: li
         io = wt / ".dependabot-review"
         io.mkdir(exist_ok=True)
         (io / "pr-body.md").write_text(pr.get("body") or "")
+        (io / "ci-logs.txt").write_text(failed_logs(repo, ci) if ci["failed"] else "")
         (io / "pr.json").write_text(json.dumps({
             "repo": repo, "number": number, "title": pr["title"], "base_ref": pr["baseRefName"],
             "base_sha": pr["baseRefOid"], "head_sha": head_sha, "mergeable": pr.get("mergeable"),
@@ -643,12 +687,15 @@ def review_with_agent(repo: str, number: int, pr: dict, head_sha: str, bumps: li
 
 def digest(results: list[dict], posted: bool) -> str:
     order = {"NEEDS_HUMAN": 0, "ERROR": 1, "NO_CRITICALS": 2, "SKIPPED_CI_PENDING": 3}
-    rows = sorted(results, key=lambda r: (order.get(r["status"], 9), r["repo"], r["number"]))
+    rows = sorted(results, key=lambda r: (not r.get("escalations"), order.get(r["status"], 9),
+                                          r["repo"], r["number"]))
     out = [f"# Dependabot review {dt.date.today()}", "",
            f"{len(results)} PR(s) reviewed or checked this run. Comments posted: {'yes' if posted else 'no'}.", "",
            "| Verdict | PR | Blocking | Nits | Approve | Merge | Title |", "|---|---|---|---|---|---|---|"]
     for r in rows:
         status = r["status"] + (" (carried over)" if r.get("carried_from") else "")
+        if r.get("escalations"):
+            status = f"ESCALATION: {', '.join(r['escalations'])} ({status})"
         out.append(f"| {status} | [{r['repo'].split('/')[-1]}#{r['number']}]({r['url']}) | "
                    f"{r.get('blocking', '')} | {r.get('nits', '')} | {r.get('approve', '')} | "
                    f"{r.get('merge', '')} | {r['title'][:70]} |")
@@ -656,6 +703,21 @@ def digest(results: list[dict], posted: bool) -> str:
     if errs:
         out += ["", f"Errors (retried next run, at most {MAX_ERRORS} times per commit):"] + [f"- {r['repo']}#{r['number']}: {r['error']}" for r in errs]
     return "\n".join(out) + "\n"
+
+
+def has_automation(repo: str) -> bool:
+    r = sh(["gh", "api", f"repos/{repo}/contents/{AUTOMATION_WORKFLOW}", "--silent"], check=False, timeout=60)
+    return r.returncode == 0
+
+
+def drop_automated(items: list[dict], check=has_automation) -> list[dict]:
+    """Leave out PRs in repos whose own dependabot-auto workflow reviews and merges them, so the
+    two never comment on the same PR. A failed lookup counts as no workflow."""
+    repos = sorted({i["repository"]["nameWithOwner"] for i in items})
+    auto = {r for r in repos if check(r)}
+    for r in sorted(auto):
+        log(f"{r}: skipped; its dependabot-auto workflow handles its Dependabot PRs")
+    return [i for i in items if i["repository"]["nameWithOwner"] not in auto]
 
 
 def search(org: str, repos: list[str], limit: int) -> list[dict]:
@@ -682,7 +744,7 @@ def cmd_review(args) -> int:
         return 0
     state_path = base / "state.json"
     state = load_state(state_path)
-    items = search(args.org, args.repo, args.search_limit)
+    items = drop_automated(search(args.org, args.repo, args.search_limit))
     todo = [i for i in items if not i.get("isDraft")]
     log(f"{len(items)} open Dependabot PR(s) in {args.org}")
 

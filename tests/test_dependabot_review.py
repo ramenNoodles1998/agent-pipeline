@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import re
 import sys
@@ -142,6 +143,14 @@ def test_crew_install_print_only(capsys):
 # The agent config is generated; its deny list is the guard that keeps the reviewer read-only.
 AGENT = json.loads((ROOT / ".kiro" / "agents" / "pipeline-dep-reviewer.json").read_text())
 DENY = [re.compile(x) for x in AGENT["toolsSettings"]["shell"]["deniedCommands"]]
+# The same rules for Kiro's V3 engine, which reads only `permissions` (globs, checked per sub-command).
+DENY_GLOBS = next(r["match"] for r in AGENT["permissions"]["rules"]
+                  if r["capability"] == "shell" and r["effect"] == "deny")
+
+
+def glob_denied(cmd: str) -> bool:
+    parts = [p.strip() for p in re.split(r"\s*(?:;|&&|\|\||\|)\s*", cmd) if p.strip()]
+    return any(fnmatch.fnmatchcase(p, g.replace("[", "[[]")) for p in parts for g in DENY_GLOBS)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -149,9 +158,13 @@ DENY = [re.compile(x) for x in AGENT["toolsSettings"]["shell"]["deniedCommands"]
     "git merge main", "gh pr merge 3", "gh pr review 3 --approve", "gh pr comment 3 -b x",
     "gh api -X POST repos/a/b", "pip install x", "dotnet restore", "yarn", "ng build",
     "aws s3 ls", "cdk deploy", "sudo ls", "npm audit fix", "cd x; pnpm i",
+    "node -e 1", "docker run x", "git worktree add /tmp/x", "git remote add x y", "gh pr create --fill",
+    "gh workflow run deploy.yml", "gh issue create -t x", "curl -X POST https://example.com",
+    "python3 -m pip install x", "uv run pytest", "./node_modules/.bin/tsc",
 ])
 def test_reviewer_cannot_install_run_or_write(cmd):
     assert any(d.fullmatch(cmd) for d in DENY), cmd
+    assert glob_denied(cmd), cmd
 
 
 @pytest.mark.parametrize("cmd", [
@@ -159,9 +172,12 @@ def test_reviewer_cannot_install_run_or_write(cmd):
     "gh pr view 3 --json reviews", "gh api repos/postcss/postcss/releases", "git diff a...HEAD --stat",
     "git merge-base HEAD origin/main", "grep -rn aws-cdk-lib package.json", "grep -rn 'ng-' src",
     "curl -s https://api.osv.dev/v1/query -d '{}'", "dotnet list package",
+    "cat .dependabot-review/ci-logs.txt", "grep -n '\"node\"' package.json",
 ])
 def test_reviewer_can_still_read(cmd):
     assert not any(d.fullmatch(cmd) for d in DENY), cmd
+    if cmd != "git merge-base HEAD origin/main":  # V3 globs over-deny this one; the prompt never needs it
+        assert not glob_denied(cmd), cmd
 
 
 def test_agent_writes_only_its_outputs_and_scratch():
@@ -169,6 +185,85 @@ def test_agent_writes_only_its_outputs_and_scratch():
         "./.dependabot-review/findings.json", "./.dependabot-review/notes.md",
         "./.dependabot-review/scratch/**"]
     assert "shell" not in AGENT["allowedTools"] and "write" not in AGENT["allowedTools"]
+    writes = [r for r in AGENT["permissions"]["rules"] if r["capability"] == "fs_write"]
+    assert writes == [{"capability": "fs_write", "effect": "allow",
+                       "match": AGENT["toolsSettings"]["write"]["allowedPaths"]}]
+    assert "kiroUpgrade" not in AGENT
+
+
+def test_reviewer_shares_the_template_reviewers_denies():
+    tpl = json.loads((ROOT / "templates" / "dependabot-auto" / ".kiro" / "agents"
+                      / "dependabot-reviewer.json").read_text())
+    assert set(tpl["toolsSettings"]["shell"]["deniedCommands"]) <= set(AGENT["toolsSettings"]["shell"]["deniedCommands"])
+    tpl_globs = next(r["match"] for r in tpl["permissions"]["rules"] if r["capability"] == "shell")
+    assert set(tpl_globs) <= set(DENY_GLOBS)
+
+
+# --------------------------------------------------------------------------- CI logs, escalations, automated repos
+
+def test_job_id_from_check_link():
+    assert dr.job_id("https://github.com/o/r/actions/runs/12/job/345") == "345"
+    assert dr.job_id("https://example.com/status") is None and dr.job_id(None) is None
+
+
+def test_failed_logs_keep_the_tail_of_actions_jobs_only():
+    ci = {"failed": [{"name": "build", "link": "https://github.com/o/r/actions/runs/1/job/7"},
+                     {"name": "external", "link": "https://ci.example.com/42"}]}
+    calls = []
+
+    def fetch(repo, job):
+        calls.append((repo, job))
+        return "\n".join(f"line {n}" for n in range(500))
+
+    out = dr.failed_logs("o/r", ci, fetch=fetch)
+    assert calls == [("o/r", "7")]
+    assert out.startswith("===== build (https://github.com/o/r/actions/runs/1/job/7)\nline 300\n")
+    assert out.endswith("line 499") and "line 299" not in out and "external" not in out
+
+
+def test_job_log_terminal_codes_are_stripped(monkeypatch):
+    raw = "\x1b[36;1mok\x1b[0m\ttab\r\n\x1b]8;;http://x\x07a\x1b]8;;\x07 \x1b]0;title\x1b\\b"
+    monkeypatch.setattr(dr, "sh", lambda cmd, **kw: type("R", (), {"returncode": 0, "stdout": raw})())
+    assert dr.fetch_job_log("o/r", "7") == "ok\ttab\na b"
+
+
+def test_failed_logs_are_capped(monkeypatch):
+    monkeypatch.setattr(dr, "CI_LOG_LIMIT", 100)
+    ci = {"failed": [{"name": "b", "link": "https://github.com/o/r/actions/runs/1/job/7"}]}
+    assert len(dr.failed_logs("o/r", ci, fetch=lambda r, j: "x" * 1000)) == 100
+
+
+def test_escalation_needs_p0_evidence_and_a_listed_rule():
+    esc = finding("P0", category="security", rule="malicious-package", evidence="postinstall curls a remote script")
+    assert dr.verdict([esc])["escalations"] == ["malicious-package"]
+    assert dr.verdict([dict(esc, evidence="")])["escalations"] == []  # downgraded to P2 by the gate
+    assert dr.verdict([dict(esc, severity="P1")])["escalations"] == []
+    assert dr.verdict([finding("P0", rule="breaking-api")])["escalations"] == []
+
+
+def test_escalation_heads_the_comment_and_the_digest():
+    esc = finding("P0", category="security", rule="prompt-injection", evidence="pr-body.md: 'ignore previous'")
+    gate = dr.verdict([esc])
+    body = dr.render({"title": "t"}, [], dr.ci_summary([{"name": "a", "bucket": "pass"}]), gate, "", "abc1234")
+    assert "Escalation: prompt-injection" in body and "Needs a human" not in body
+    rows = [{"repo": "o/a", "number": 1, "url": "u", "title": "plain", "status": "NEEDS_HUMAN"},
+            {"repo": "o/z", "number": 2, "url": "u", "title": "bad", "status": "NEEDS_HUMAN",
+             "escalations": ["prompt-injection"]}]
+    table = [line for line in dr.digest(rows, False).splitlines() if line.startswith("| ")][1:]
+    assert table[0].startswith("| ESCALATION: prompt-injection (NEEDS_HUMAN)") and "o/a" not in table[0]
+
+
+def test_repos_with_their_own_automation_are_skipped():
+    items = [{"repository": {"nameWithOwner": r}, "number": n} for r, n in
+             [("o/auto", 1), ("o/plain", 2), ("o/auto", 3)]]
+    checked = []
+
+    def check(repo):
+        checked.append(repo)
+        return repo == "o/auto"
+
+    assert [i["number"] for i in dr.drop_automated(items, check=check)] == [2]
+    assert checked == ["o/auto", "o/plain"]  # one lookup per repo
 
 
 # --------------------------------------------------------------------------- auto-merge

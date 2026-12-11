@@ -2,7 +2,8 @@
 
 Kiro agents turn a one-paragraph task into a reviewed change. A small script, not a
 model, decides when the work is done. You can run it locally with `agent-run` or from GitHub
-Actions. `dependabot-review` reuses the same ranking and gate to review Dependabot PRs.
+Actions. `dependabot-review` reuses the same ranking and gate to review Dependabot PRs on your
+machine, and `dependabot-auto` installs a GitHub Actions loop that reviews, fixes, and merges them.
 
 It was built for the Boise State Web Team: team-mode checks and PR conventions key on the
 `Boise-State-Development` GitHub org. Elsewhere, `agent-run` treats every repo as your own.
@@ -141,7 +142,8 @@ gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → 
 
 - **Facts first, no model:** the bumped packages and their jump (major, minor, patch, downgrade)
   come from the PR body. A failing CI check is a P0 and a downgrade is a P1, both added by the
-  script itself.
+  script itself. When CI failed, the last 200 lines of each failed Actions job's log go to the
+  agent in `ci-logs.txt`, so its finding can say which change broke the build.
 - **The agent (`pipeline-dep-reviewer`)** reads the manifest and lockfile diff, the upstream
   release notes, and how the repo uses each package. It checks advisories with
   `npm audit --package-lock-only` or the OSV API and compares engine requirements with the repo's
@@ -150,6 +152,13 @@ gh search (author app/dependabot) → facts: bumps + semver jump, CI checks → 
   PR write. It writes only `findings.json`, `notes.md`, and files under `.dependabot-review/scratch/`.
 - **Verdict:** no P0/P1 (after the gate downgrades blockers that have no evidence) means
   **No criticals**. P2/P3 are listed as nits and never block.
+- **Escalations:** four P0 rules mark a PR as more than ordinary breakage: `malicious-package`,
+  `compromised-package`, `prompt-injection` (instructions planted in the PR body or release
+  notes), and `security-unfixable`. The comment then opens with "Escalation" and the PR heads the
+  digest. Like any P0, one without evidence is downgraded and does not count.
+- **Repos with their own loop are skipped.** A repo that has `.github/workflows/dependabot-auto.yml`
+  on its default branch (see below) handles its own Dependabot PRs, so `dependabot-review` leaves
+  them alone and the two never comment on the same PR.
 - **Lenses:** functionality (breaking changes the repo hits, engine ranges), security
   (advisories, lockfile surprises, install scripts), maintainability, and code quality of the
   change itself (lockfile matches the manifest, pinning style matches the repo, no duplicate
@@ -200,6 +209,12 @@ dependabot-review crew-install --post [--approve-repo R] [--auto-merge-repo R]  
 Install: `ln -s ~/work/agent-pipeline/bin/dependabot-review ~/.local/bin/` and
 `ln -s ~/work/agent-pipeline/.kiro/agents/pipeline-dep-reviewer.json ~/.kiro/agents/`.
 
+The reviewer's deny list is shared with the GitHub Actions reviewer: `scripts/build_agents.py`
+reads it from `templates/dependabot-auto/.kiro/agents/dependabot-reviewer.json` and adds the Python
+package managers. The agent file carries the rules twice, as `toolsSettings` for Kiro's V2 engine
+(which `dependabot-review` runs) and as `permissions` for V3, so Kiro's automatic upgrade leaves it
+alone.
+
 **Scheduling with Kiro Crew.** `crew-install` registers a zero-token `--command` cron job with
 `--managed-by agent-pipeline:dependabot-review`, so running it again replaces the job. Crew caps a
 command job at 3600 s, so the job passes `--budget-minutes 50`, and PRs that do not fit wait for
@@ -207,12 +222,44 @@ the next day. Crew runs command jobs in its sandbox. If `kiro-cli` or `gh` canno
 logins there, use a user cron or systemd timer instead, for example
 `0 7 * * 1-5  ~/.local/bin/dependabot-review --post >> ~/.agent-runs/dependabot/cron.log 2>&1`.
 
+## Dependabot automation in GitHub Actions: `dependabot-auto`
+
+`dependabot-auto` installs a GitHub Actions loop into one repo. It reviews each Dependabot PR,
+fixes the code when the new version breaks it, then approves and merges. A person is asked only
+for a package that looks malicious or compromised, instructions planted in the PR, or a security
+update that cannot be made to pass. A script makes every decision; two Kiro agents produce the
+evidence (a read-only reviewer, and a fixer that runs the PR's dependencies with no token that can
+write to the repo).
+
+```bash
+dependabot-auto install --repo ~/work/some-repo   # copy the files in and fill in the repo's parts
+dependabot-auto check --repo ~/work/some-repo     # what is missing or out of date
+```
+
+- **What it installs:** two workflows, the gate script (`scripts/dependabot-auto.mjs`) and its
+  tests, an action that checks artifact digests between jobs, the two agents, and
+  `docs/dependabot-automation.md`, which explains the loop, its limits, and its security model.
+- **Fitted to the repo:** the loop wakes when the repo's `pull_request` workflows finish, so
+  install lists their names. The fix job sets up Node from the repo's version file, and .NET and
+  the GitHub Packages NuGet feed only when the repo uses them.
+- **Safe to re-run:** it never replaces a file that differs unless you pass `--force` (the old
+  copy goes to `.git/dependabot-auto-backup/`), and it never commits or pushes.
+- **Still needed per repo:** a GitHub App installed on the repo, the `DEPENDABOT_APP_ID`
+  variable, the `DEPENDABOT_APP_PRIVATE_KEY` and `KIRO_API_KEY` secrets, a catch-all owner in
+  CODEOWNERS (who an escalation mentions), and the files merged to the default branch.
+  `dependabot-auto check` lists what is missing.
+
+Install: `ln -s ~/work/agent-pipeline/bin/dependabot-auto ~/.local/bin/`. The template lives in
+`templates/dependabot-auto/`; test the gate there with
+`node --test templates/dependabot-auto/scripts/tests/*.test.mjs`.
+
 ## Files
 
 | Path | What |
 |---|---|
 | `bin/agent-run` | Local runner (symlinked into `~/.local/bin`) |
 | `bin/dependabot-review`, `scripts/dependabot_review.py` | Dependabot PR review, and its tests in `tests/test_dependabot_review.py` |
+| `bin/dependabot-auto`, `templates/dependabot-auto/` | Installs and checks the GitHub Actions Dependabot loop (workflows, gate script and tests, two agents, docs) in a repo |
 | `scripts/build_agents.py` | Source for the agent prompts. Edit it, then run it to regenerate `.kiro/agents/` |
 | `.kiro/agents/` | Generated agent configs (symlinked into `~/.kiro/agents`) |
 | `scripts/gate.py`, `tests/test_gate.py` | The decision rules and their tests |

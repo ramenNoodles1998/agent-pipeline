@@ -48,5 +48,73 @@
     "file://README.md",
     "file://.agent-pipeline/research.md"
   ],
-  "includeMcpJson": false
+  "includeMcpJson": false,
+  "permissions": {
+    "rules": [
+      {
+        "capability": "shell",
+        "effect": "allow",
+        "match": [
+          "python3 *gate.py *",
+          "mkdir -p .agent-pipeline*"
+        ]
+      },
+      {
+        "capability": "shell",
+        "effect": "deny",
+        "match": [
+          "*git* push --force*",
+          "*git*\"push --force*",
+          "*git*'push --force*",
+          "*git* push -f*",
+          "*git*\"push -f*",
+          "*git*'push -f*",
+          "*git* reset --hard*",
+          "*git*\"reset --hard*",
+          "*git*'reset --hard*",
+          "*git* clean -f*",
+          "*git*\"clean -f*",
+          "*git*'clean -f*",
+          "*git* rebase*",
+          "*git*\"rebase*",
+          "*git*'rebase*",
+          "*gh *pr *merge *",
+          "*gh *pr *merge",
+          "*gh *pr *merge\"*",
+          "*gh *pr *merge'*"
+        ]
+      },
+      {
+        "capability": "fs_write",
+        "effect": "allow",
+        "match": [
+          "./.agent-pipeline/**"
+        ]
+      },
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      },
+      {
+        "capability": "subagent",
+        "effect": "allow",
+        "match": [
+          "pipeline-*"
+        ]
+      },
+      {
+        "capability": "subagent",
+        "effect": "deny",
+        "match": [
+          "*"
+        ],
+        "exclude": [
+          "pipeline-*"
+        ]
+      }
+    ],
+    "policies": [
+      "read-only-shell"
+    ]
+  }
 }

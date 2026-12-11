@@ -139,7 +139,7 @@ the finding. Do not argue style the linter already enforces.
         "toolsSettings": {
             "write": {"allowedPaths": ["./.agent-pipeline/findings/review-*.json"]},
             "shell": {"autoAllowReadonly": True,
-                      "deniedCommands": [r".*\bgit\b.*(push|commit|reset|clean|rebase|checkout|switch|stash).*", r".*\bgh\b.*(pr merge|pr review --approve).*"]},
+                      "deniedCommands": [r".*\bgit\b.*(push|commit|reset|clean|rebase|checkout|switch|stash).*", r".*\bgh\b.*\bpr\b.*\b(merge|review)\b.*"]},
         },
     },
     "pipeline-security": {
@@ -316,6 +316,9 @@ Assumptions:
         "shell": {
             "autoAllowReadonly": True,
             "denyByDefault": True,
+            # find and rg can run other programs (-exec, --pre); a read-only agent may not.
+            "deniedCommands": [r".*\bfind\b.*\s-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b.*",
+                               r".*\brg\b.*\s--pre(-glob)?\b.*"],
             "allowedCommands": [
                 r"^git (log|show|status|diff|ls-files|branch --list|rev-parse)\b.*",
                 r"^gh (issue (list|view)|pr (list|view)|repo view)\b.*",
@@ -462,9 +465,8 @@ files are written; a short final message is enough.
 """,
     "tools": ["read", "glob", "grep", "code", "shell", "write", "web_fetch", "introspect"],
     "allowedTools": ["read", "glob", "grep", "code", "web_fetch", "introspect"],
-    # Two formats of the same rules: the V2 engine (agent-run and dependabot-review pass
-    # --agent-engine v2) enforces toolsSettings; V3 reads only permissions. With both present,
-    # Kiro's automatic upgrade leaves the file alone.
+    # Two formats of the same rules (see "V3 permissions" below). With both present, Kiro's
+    # automatic upgrade leaves the file alone.
     "toolsSettings": {
         "write": {"allowedPaths": _DEP_WRITES},
         "shell": {"autoAllowReadonly": True, "deniedCommands": _DEP_REGEX},
@@ -481,6 +483,93 @@ files are written; a short final message is enough.
     "resources": ["file://AGENTS.md", "file://README.md"],
 }
 
+# --------------------------------------------------------------------------- V3 permissions
+# Each agent carries its rules twice: toolsSettings (regex) for Kiro's V2 engine and `permissions`
+# (globs) for V3. V3 ignores toolsSettings, and rewrites any file without `permissions` when it starts.
+# Tested 2026-12-10 with kiro-cli 3.8.2: with --trust-all-tools, which agent-run and dependabot-review
+# pass, V2 ran commands its toolsSettings deny; V3 blocked them. Only V3 enforces these rules there.
+# Its automatic translation drops word boundaries (`\bgit\b.*commit` becomes `*git*commit*`, which
+# also blocks `grep -rn commit src`), so each agent's shell rules are written here as globs. V3 checks every sub-command of a ; && || | chain.
+
+def git_globs(subs: list[str]) -> list[str]:
+    return [g for c in subs for g in (f"*git* {c}*", f'*git*"{c}*', f"*git*'{c}*")]
+
+
+def gh_globs(phrases: list[str]) -> list[str]:
+    """`gh pr merge` and the like, ending at a word, so `gh pr view --json mergeable` still runs."""
+    return [g for p in phrases for g in (f"*gh *{p} *", f"*gh *{p}", f'*gh *{p}"*', f"*gh *{p}'*")]
+
+
+AWS = start_globs(["aws"])
+READ_ONLY_GIT = ["push", "commit", "reset", "clean", "rebase", "checkout", "switch", "stash"]
+REFINER_ALLOWED = (
+    [f"git {c}" for c in ("log", "show", "status", "diff", "ls-files", "branch --list", "rev-parse")]
+    + [f"gh {c}" for c in ("issue list", "issue view", "pr list", "pr view", "repo view")]
+    + ["ls", "cat", "head", "tail", "wc", "find", "grep", "rg"])
+
+SHELL_RULES = {
+    "pipeline-researcher": [{"capability": "shell", "effect": "deny",
+                             "match": git_globs(["push", "commit", "reset", "clean", "rebase"])}],
+    "pipeline-coder": [{"capability": "shell", "effect": "deny", "match": (
+        git_globs(["push", "reset --hard", "clean -f", "rebase", "branch -D", "checkout main", "switch main"])
+        + gh_globs(["pr *merge", "repo *delete", "variable *set"]) + ["*gh *secret*"]
+        + ["*cdk *deploy*", "*cdk *destroy*"] + AWS)}],
+    "pipeline-reviewer": [{"capability": "shell", "effect": "deny",
+                           "match": git_globs(READ_ONLY_GIT) + gh_globs(["pr *merge", "pr *review"])}],
+    "pipeline-security": [{"capability": "shell", "effect": "deny",
+                           "match": git_globs(READ_ONLY_GIT) + ["*npm* audit fix*"] + AWS}],
+    "pipeline-ux-qa": [{"capability": "shell", "effect": "deny", "match": git_globs(READ_ONLY_GIT) + AWS}],
+    "pipeline-orchestrator": [
+        {"capability": "shell", "effect": "allow", "match": ["python3 *gate.py *", "mkdir -p .agent-pipeline*"]},
+        {"capability": "shell", "effect": "deny", "match": (
+            git_globs(["push --force", "push -f", "reset --hard", "clean -f", "rebase"]) + gh_globs(["pr *merge"]))},
+    ],
+    # V2's denyByDefault: everything but the read-only list is denied.
+    "pipeline-refiner": [
+        {"capability": "shell", "effect": "allow", "match": [g for c in REFINER_ALLOWED for g in (c, f"{c} *")]},
+        {"capability": "shell", "effect": "deny", "match": ["*"],
+         "exclude": [g for c in REFINER_ALLOWED for g in (c, f"{c} *")]},
+        {"capability": "shell", "effect": "deny", "match": [
+            "find *-exec*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*", "rg *--pre*"]},
+    ],
+}
+
+
+def permissions_for(c: dict) -> dict:
+    ts = c.get("toolsSettings", {})
+    rules = list(SHELL_RULES.get(c["name"], []))
+    write = ts.get("write", {})
+    if write.get("allowedPaths"):
+        rules.append({"capability": "fs_write", "effect": "allow", "match": write["allowedPaths"]})
+    if write.get("deniedPaths"):
+        rules.append({"capability": "fs_write", "effect": "deny", "match": write["deniedPaths"]})
+    if {"read", "glob", "grep", "code"} & set(c["tools"]):
+        rules.append({"capability": "fs_read", "effect": "allow"})
+    rules += [{"capability": t, "effect": "allow"} for t in ("web_fetch", "web_search") if t in c["allowedTools"]]
+    crew = ts.get("crew", {}).get("availableAgents")
+    if crew:
+        rules += [{"capability": "subagent", "effect": "allow", "match": crew},
+                  {"capability": "subagent", "effect": "deny", "match": ["*"], "exclude": crew}]
+    out = {"rules": rules}
+    if ts.get("shell", {}).get("autoAllowReadonly"):
+        out["policies"] = ["read-only-shell"]
+    return out
+
+
+def build() -> list[dict]:
+    configs = [{"name": n, **c} for n, c in AGENTS.items()] + [ORCHESTRATOR, REFINER, DEP_REVIEWER]
+    out = []
+    for c in configs:
+        c = json.loads(json.dumps(c))
+        c.setdefault("resources", ["file://AGENTS.md", "file://README.md", "file://.agent-pipeline/research.md"])
+        c["includeMcpJson"] = False
+        if {"web_fetch", "web_search"} & set(c["tools"]) and "web" not in c["tools"]:
+            c["tools"].append("web")  # V3's web tool; V2 ignores it
+        c.setdefault("permissions", permissions_for(c))
+        out.append(c)
+    return out
+
+
 def main() -> None:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__)
@@ -488,15 +577,13 @@ def main() -> None:
                     help="regenerate only these agents (leaves the other JSON files untouched)")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    configs = [{"name": n, **c} for n, c in AGENTS.items()] + [ORCHESTRATOR, REFINER, DEP_REVIEWER]
+    configs = build()
     if args.only:
         unknown = set(args.only) - {c["name"] for c in configs}
         if unknown:
             ap.error(f"unknown agent(s): {', '.join(sorted(unknown))}")
         configs = [c for c in configs if c["name"] in args.only]
     for c in configs:
-        c.setdefault("resources", ["file://AGENTS.md", "file://README.md", "file://.agent-pipeline/research.md"])
-        c["includeMcpJson"] = False
         (OUT / f"{c['name']}.json").write_text(json.dumps(c, indent=2) + "\n")
         print(OUT / f"{c['name']}.json")
 

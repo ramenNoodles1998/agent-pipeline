@@ -11,7 +11,8 @@
     "write",
     "web_search",
     "web_fetch",
-    "introspect"
+    "introspect",
+    "web"
   ],
   "allowedTools": [
     "read",
@@ -41,5 +42,53 @@
     "file://README.md",
     "file://.agent-pipeline/research.md"
   ],
-  "includeMcpJson": false
+  "includeMcpJson": false,
+  "permissions": {
+    "rules": [
+      {
+        "capability": "shell",
+        "effect": "deny",
+        "match": [
+          "*git* push*",
+          "*git*\"push*",
+          "*git*'push*",
+          "*git* commit*",
+          "*git*\"commit*",
+          "*git*'commit*",
+          "*git* reset*",
+          "*git*\"reset*",
+          "*git*'reset*",
+          "*git* clean*",
+          "*git*\"clean*",
+          "*git*'clean*",
+          "*git* rebase*",
+          "*git*\"rebase*",
+          "*git*'rebase*"
+        ]
+      },
+      {
+        "capability": "fs_write",
+        "effect": "allow",
+        "match": [
+          "./AGENTS.md",
+          "./.agent-pipeline/**"
+        ]
+      },
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      },
+      {
+        "capability": "web_fetch",
+        "effect": "allow"
+      },
+      {
+        "capability": "web_search",
+        "effect": "allow"
+      }
+    ],
+    "policies": [
+      "read-only-shell"
+    ]
+  }
 }

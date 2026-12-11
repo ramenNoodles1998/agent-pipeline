@@ -10,7 +10,8 @@
     "shell",
     "write",
     "web_fetch",
-    "introspect"
+    "introspect",
+    "web"
   ],
   "allowedTools": [
     "read",
@@ -29,7 +30,7 @@
       "autoAllowReadonly": true,
       "deniedCommands": [
         ".*\\bgit\\b.*(push|commit|reset|clean|rebase|checkout|switch|stash).*",
-        ".*\\bgh\\b.*(pr merge|pr review --approve).*"
+        ".*\\bgh\\b.*\\bpr\\b.*\\b(merge|review)\\b.*"
       ]
     }
   },
@@ -38,5 +39,61 @@
     "file://README.md",
     "file://.agent-pipeline/research.md"
   ],
-  "includeMcpJson": false
+  "includeMcpJson": false,
+  "permissions": {
+    "rules": [
+      {
+        "capability": "shell",
+        "effect": "deny",
+        "match": [
+          "*git* push*",
+          "*git*\"push*",
+          "*git*'push*",
+          "*git* commit*",
+          "*git*\"commit*",
+          "*git*'commit*",
+          "*git* reset*",
+          "*git*\"reset*",
+          "*git*'reset*",
+          "*git* clean*",
+          "*git*\"clean*",
+          "*git*'clean*",
+          "*git* rebase*",
+          "*git*\"rebase*",
+          "*git*'rebase*",
+          "*git* checkout*",
+          "*git*\"checkout*",
+          "*git*'checkout*",
+          "*git* switch*",
+          "*git*\"switch*",
+          "*git*'switch*",
+          "*git* stash*",
+          "*git*\"stash*",
+          "*git*'stash*",
+          "*gh *pr *merge *",
+          "*gh *pr *merge",
+          "*gh *pr *merge\"*",
+          "*gh *pr *merge'*",
+          "*gh *pr *review *",
+          "*gh *pr *review",
+          "*gh *pr *review\"*",
+          "*gh *pr *review'*"
+        ]
+      },
+      {
+        "capability": "fs_write",
+        "effect": "allow",
+        "match": [
+          "./.agent-pipeline/findings/review-*.json"
+        ]
+      },
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      }
+    ],
+    "policies": [
+      "read-only-shell"
+    ]
+  }
 }

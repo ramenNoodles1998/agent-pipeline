@@ -19,6 +19,10 @@
     "shell": {
       "autoAllowReadonly": true,
       "denyByDefault": true,
+      "deniedCommands": [
+        ".*\\bfind\\b.*\\s-(exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\\b.*",
+        ".*\\brg\\b.*\\s--pre(-glob)?\\b.*"
+      ],
       "allowedCommands": [
         "^git (log|show|status|diff|ls-files|branch --list|rev-parse)\\b.*",
         "^gh (issue (list|view)|pr (list|view)|repo view)\\b.*",
@@ -30,5 +34,123 @@
     "file://AGENTS.md",
     "file://README.md"
   ],
-  "includeMcpJson": false
+  "includeMcpJson": false,
+  "permissions": {
+    "rules": [
+      {
+        "capability": "shell",
+        "effect": "allow",
+        "match": [
+          "git log",
+          "git log *",
+          "git show",
+          "git show *",
+          "git status",
+          "git status *",
+          "git diff",
+          "git diff *",
+          "git ls-files",
+          "git ls-files *",
+          "git branch --list",
+          "git branch --list *",
+          "git rev-parse",
+          "git rev-parse *",
+          "gh issue list",
+          "gh issue list *",
+          "gh issue view",
+          "gh issue view *",
+          "gh pr list",
+          "gh pr list *",
+          "gh pr view",
+          "gh pr view *",
+          "gh repo view",
+          "gh repo view *",
+          "ls",
+          "ls *",
+          "cat",
+          "cat *",
+          "head",
+          "head *",
+          "tail",
+          "tail *",
+          "wc",
+          "wc *",
+          "find",
+          "find *",
+          "grep",
+          "grep *",
+          "rg",
+          "rg *"
+        ]
+      },
+      {
+        "capability": "shell",
+        "effect": "deny",
+        "match": [
+          "*"
+        ],
+        "exclude": [
+          "git log",
+          "git log *",
+          "git show",
+          "git show *",
+          "git status",
+          "git status *",
+          "git diff",
+          "git diff *",
+          "git ls-files",
+          "git ls-files *",
+          "git branch --list",
+          "git branch --list *",
+          "git rev-parse",
+          "git rev-parse *",
+          "gh issue list",
+          "gh issue list *",
+          "gh issue view",
+          "gh issue view *",
+          "gh pr list",
+          "gh pr list *",
+          "gh pr view",
+          "gh pr view *",
+          "gh repo view",
+          "gh repo view *",
+          "ls",
+          "ls *",
+          "cat",
+          "cat *",
+          "head",
+          "head *",
+          "tail",
+          "tail *",
+          "wc",
+          "wc *",
+          "find",
+          "find *",
+          "grep",
+          "grep *",
+          "rg",
+          "rg *"
+        ]
+      },
+      {
+        "capability": "shell",
+        "effect": "deny",
+        "match": [
+          "find *-exec*",
+          "find *-ok*",
+          "find *-delete*",
+          "find *-fprint*",
+          "find *-fls*",
+          "rg *--pre*"
+        ]
+      },
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      }
+    ],
+    "policies": [
+      "read-only-shell"
+    ]
+  }
 }

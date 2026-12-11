@@ -211,9 +211,10 @@ Install: `ln -s ~/work/agent-pipeline/bin/dependabot-review ~/.local/bin/` and
 
 The reviewer's deny list is shared with the GitHub Actions reviewer: `scripts/build_agents.py`
 reads it from `templates/dependabot-auto/.kiro/agents/dependabot-reviewer.json` and adds the Python
-package managers. The agent file carries the rules twice, as `toolsSettings` for Kiro's V2 engine
-(which `dependabot-review` runs) and as `permissions` for V3, so Kiro's automatic upgrade leaves it
-alone.
+package managers. Every agent file carries its rules twice, as `toolsSettings` for Kiro's V2 engine
+and as `permissions` for V3, so Kiro's automatic upgrade leaves the files alone. With
+`--trust-all-tools`, which these tools pass, only V3 enforces the deny rules: a test on 2026-12-10
+(kiro-cli 3.8.2) showed V2 running commands its rules deny.
 
 **Scheduling with Kiro Crew.** `crew-install` registers a zero-token `--command` cron job with
 `--managed-by agent-pipeline:dependabot-review`, so running it again replaces the job. Crew caps a

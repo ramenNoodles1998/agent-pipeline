@@ -10,7 +10,8 @@
     "shell",
     "write",
     "web_fetch",
-    "introspect"
+    "introspect",
+    "web"
   ],
   "allowedTools": [
     "read",

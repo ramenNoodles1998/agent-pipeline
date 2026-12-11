@@ -10,7 +10,8 @@
     "shell",
     "write",
     "web_fetch",
-    "introspect"
+    "introspect",
+    "web"
   ],
   "allowedTools": [
     "read",
@@ -39,5 +40,66 @@
     "file://README.md",
     "file://.agent-pipeline/research.md"
   ],
-  "includeMcpJson": false
+  "includeMcpJson": false,
+  "permissions": {
+    "rules": [
+      {
+        "capability": "shell",
+        "effect": "deny",
+        "match": [
+          "*git* push*",
+          "*git*\"push*",
+          "*git*'push*",
+          "*git* commit*",
+          "*git*\"commit*",
+          "*git*'commit*",
+          "*git* reset*",
+          "*git*\"reset*",
+          "*git*'reset*",
+          "*git* clean*",
+          "*git*\"clean*",
+          "*git*'clean*",
+          "*git* rebase*",
+          "*git*\"rebase*",
+          "*git*'rebase*",
+          "*git* checkout*",
+          "*git*\"checkout*",
+          "*git*'checkout*",
+          "*git* switch*",
+          "*git*\"switch*",
+          "*git*'switch*",
+          "*git* stash*",
+          "*git*\"stash*",
+          "*git*'stash*",
+          "*npm* audit fix*",
+          "aws",
+          "aws *",
+          "* aws",
+          "* aws *",
+          "*(aws",
+          "*(aws *",
+          "*`aws",
+          "*`aws *",
+          "*\"aws *",
+          "*'aws *",
+          "*bin/aws",
+          "*bin/aws *"
+        ]
+      },
+      {
+        "capability": "fs_write",
+        "effect": "allow",
+        "match": [
+          "./.agent-pipeline/findings/security-*.json"
+        ]
+      },
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      }
+    ],
+    "policies": [
+      "read-only-shell"
+    ]
+  }
 }

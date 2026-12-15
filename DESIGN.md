@@ -65,7 +65,7 @@ stuck and why.
 
 ## GitHub Actions
 
-- `ci.yml`: build + unit tests + gate tests on every PR and push to main; also `workflow_call`.
+- `ci.yml` (in `templates/agent-pipeline/.github/workflows/`, copied into a project): build + unit tests + gate tests on every PR and push to main; also `workflow_call`.
 - `agent-pipeline.yml`: manual `workflow_dispatch` with a task. Runs the orchestrator headless
   with `KIRO_API_KEY`, pushes `agent/run-N`, opens a draft PR labelled with the decision, then
   calls `ci.yml` on that branch (pushes made with `GITHUB_TOKEN` do not trigger other workflows,

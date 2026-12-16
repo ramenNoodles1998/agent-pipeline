@@ -115,8 +115,8 @@ Tips:
 
 ## Run it from GitHub Actions
 
-Copy `.github/workflows/agent-pipeline.yml` and `ci.yml` into a repo that has the pipeline
-installed (`agent-run install`). Then open Actions, choose agent-pipeline, choose Run workflow,
+Copy `agent-pipeline.yml` and `ci.yml` from `templates/agent-pipeline/.github/workflows/` into the
+`.github/workflows/` of a repo that has the pipeline installed (`agent-run install`). Then open Actions, choose agent-pipeline, choose Run workflow,
 and type a task. The workflow:
 
 - runs on GitHub-hosted `ubuntu-latest` and logs in to Kiro with the repo secret `KIRO_API_KEY`;
@@ -271,5 +271,6 @@ Install: `ln -s ~/work/agent-pipeline/bin/dependabot-auto ~/.local/bin/`. The te
 | `scripts/gate.py`, `tests/test_gate.py` | The decision rules and their tests |
 | `scripts/pick_node.py`, `tests/test_pick_node.py` | Picks a Node release the target repo accepts |
 | `schemas/finding.schema.json` | The format every review stage writes |
-| `.github/workflows/` | The GitHub Actions version of the pipeline, and its CI |
+| `templates/agent-pipeline/.github/workflows/` | The GitHub Actions version of the pipeline and its CI, to copy into a project |
+| `.github/workflows/test.yml` | This toolkit's own CI: Python tests, gate tests, shellcheck, actionlint |
 | `DESIGN.md` | Why it is built this way, and open questions |

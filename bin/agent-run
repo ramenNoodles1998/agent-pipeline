@@ -32,7 +32,7 @@
 # outcome-first title, "Closes #N", the repo's PR template. --merge is refused on
 # Boise-State-Development repos: PRs there need a human review.
 #
-# It does what .github/workflows/agent-pipeline.yml does, without GitHub Actions:
+# It does what templates/agent-pipeline/.github/workflows/agent-pipeline.yml does, without GitHub Actions:
 # new branch -> orchestrator (research -> code -> review|security|ux-qa -> gate.py, looped)
 # -> read the gate's decision -> optional push / PR / merge. The gate script, not a model,
 # decides PASS / FIX / ESCALATE. Kiro uses whatever account `kiro-cli whoami` shows.
